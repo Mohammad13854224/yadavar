@@ -38,8 +38,8 @@ export const httpApi: Api = {
   removeMedia: (names: string[]) => call<{ removed: string[] }>('/api/media/remove', { names }),
   updateCard: (id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }) =>
     call<Card>('/api/card/update', { id, ...patch }),
-  answer: (cardId: string, rating: number, millis: number) =>
-    call<{ card: Card; revlog: ReviewLogEntry[] }>('/api/answer', { cardId, rating, millis }),
+  answer: (cardId: string, rating: number, millis: number, days?: number | null) =>
+    call<{ card: Card; revlog: ReviewLogEntry[] }>('/api/answer', { cardId, rating, millis, ...(days == null ? {} : { days }) }),
   undo: () => call<{ ok?: boolean }>('/api/undo', {}),
   redo: () => call<{ ok?: boolean }>('/api/redo', {}),
   moveItems: (nodes: string[], cards: string[], to: string | null) => call('/api/move', { nodes, cards, to }),

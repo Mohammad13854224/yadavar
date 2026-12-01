@@ -350,8 +350,8 @@ def all_cards_json() -> list[dict]:
 
 
 def revlog_json() -> list[dict]:
-    rows = col.db.all("select id, cid, ease from revlog where ease between 1 and 4 order by id")
-    return [{"cardId": str(cid), "at": rid, "rating": ease} for rid, cid, ease in rows]
+    rows = col.db.all("select id, cid, ease, ivl from revlog where ease between 1 and 4 order by id")
+    return [{"cardId": str(cid), "at": rid, "rating": ease, "interval": ivl} for rid, cid, ease, ivl in rows]
 
 
 def settings_get() -> dict:
@@ -520,23 +520,36 @@ def next_card(folder_id) -> dict:
 RATINGS = {1: CardAnswer.AGAIN, 2: CardAnswer.HARD, 3: CardAnswer.GOOD, 4: CardAnswer.EASY}
 
 
-def answer(card_id: int, rating: int, millis: int = 0) -> dict:
-    if is_practice(card_id):
+def answer(card_id: int, rating: int, millis: int = 0, days=None) -> dict:
+    """Give Anki the grade and, when `days` is given, move the next review to exactly that many days from today.
+    The grade and the manual interval are one undo step."""
+    manual = days is not None
+    # A manual interval is an explicit request: even a card already reviewed today gets its new date.
+    if not manual and is_practice(card_id):
         return {"card": card_json(col.get_card(card_id)), "revlog": [], "practice": True}
     card = col.get_card(card_id)
-    card.start_timer()  # build_answer reads Anki's card timer; the real time on screen is set just below
-    states = col._backend.get_scheduling_states(card_id)
-    answer_input = col.sched.build_answer(card=card, states=states, rating=RATINGS[rating])
-    answer_input.milliseconds_taken = max(0, min(int(millis), 60000))
-    top = col.sched.get_queued_cards(fetch_limit=1).cards
-    if top and top[0].card.id == card_id:
-        col.sched.answer_card(answer_input)
-    else:
-        # A folder is studied on its own, but Anki's queue for its deck also holds the subfolders' cards: when one of
-        # those is ahead, Anki would refuse an answer for this card (and a refused answer wipes Anki's undo history).
-        # "Grade now" (what Anki's card browser uses) applies the very same scheduling states as one undo step; it only
-        # does not record the seconds spent (writing them into the review log by hand would also wipe the undo history).
-        col._backend.grade_now(card_ids=[card_id], rating=RATINGS[rating])
+
+    def run():
+        card.start_timer()  # build_answer reads Anki's card timer; the real time on screen is set just below
+        states = col._backend.get_scheduling_states(card_id)
+        answer_input = col.sched.build_answer(card=card, states=states, rating=RATINGS[rating])
+        answer_input.milliseconds_taken = max(0, min(int(millis), 60000))
+        top = col.sched.get_queued_cards(fetch_limit=1).cards
+        if top and top[0].card.id == card_id:
+            col.sched.answer_card(answer_input)
+        else:
+            # A folder is studied on its own, but Anki's queue for its deck also holds the subfolders' cards: when one of
+            # those is ahead, Anki would refuse an answer for this card (and a refused answer wipes Anki's undo history).
+            # "Grade now" (what Anki's card browser uses) applies the very same scheduling states as one undo step; it only
+            # does not record the seconds spent (writing them into the review log by hand would also wipe the undo history).
+            col._backend.grade_now(card_ids=[card_id], rating=RATINGS[rating])
+        if manual:
+            # Anki's own "set due date": the card becomes a review card due exactly `days` from today. The `!` makes Anki
+            # also store the chosen interval itself (not its previous one).
+            n = max(0, min(36500, int(days)))
+            col.sched.set_due_date([card_id], f"{n}!")
+
+    tx(run)
     return {"card": card_json(col.get_card(card_id)), "revlog": revlog_json()[-1:]}
 
 
@@ -1021,7 +1034,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/cardfull":
             return card_json(col.get_card(int(b["id"])))
         if path == "/api/answer":
-            return answer(int(b["cardId"]), int(b["rating"]), int(b.get("millis", 0)))
+            days = b.get("days")
+            return answer(int(b["cardId"]), int(b["rating"]), int(b.get("millis", 0)), None if days is None else int(days))
         if path == "/api/undo":
             return undo()
         if path == "/api/settings":
@@ -1048,6 +1062,9 @@ def test_route(path: str, b: dict) -> dict:
         col.decks.remove([d.id for d in col.decks.all_names_and_ids() if d.id != 1])
         col.remove_notes(col.find_notes(f'note:"{NOTETYPE}"'))
         col.db.execute("delete from revlog")
+        # a test may have moved the collection's clock (api.shift with negative seconds): a fresh test starts today
+        # (Anki keeps crt at the start of its own day, not at the exact creation second)
+        col.db.execute("update col set crt = ?", col.sched.day_cutoff - 86400)
         col.set_config(SETTINGS_KEY, {})
         col.remove_config("ankio_fsrs_check")
         set_deck_options(fsrs=False, retention=0.9, learn_steps=[10], relearn_steps=[10])

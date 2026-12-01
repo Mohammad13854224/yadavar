@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { chromium, type Browser, type Locator, type Page } from 'playwright-core'
-import { intervalLabel } from '../src/lib/format'
+import { dueLabel, intervalLabel } from '../src/lib/format'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SERVER = resolve(ROOT, '..', 'yadavar-server')
@@ -35,7 +35,7 @@ async function http<T = any>(path: string, body?: unknown): Promise<T> {
   return r.json() as Promise<T>
 }
 type N = { id: string; parentId: string | null; name: string }
-type C = { id: string; folderId: string | null; name: string; state: string; due: number; ready: boolean; recall?: number; fsrs?: boolean }
+type C = { id: string; folderId: string | null; name: string; state: string; due: number; interval?: number; ready: boolean; recall?: number; fsrs?: boolean }
 type W = { id: string; kind: 'text' | 'image' | 'audio'; mediaId: string; x: number; y: number; w: number; h: number; html?: string }
 /** a side showing `text` (so the test can tell which card is on screen) and the given widgets */
 const side = (text: string, widgets: W[] = []) => ({ html: text ? `<div dir="rtl">${text}</div>` : '', widgets })
@@ -45,7 +45,7 @@ const api = {
   /** a new card; its front shows its name, its back «پشت name» */
   card: (folderId: string | null, name: string, front = side(name), back = side('پشت ' + name)) =>
     http<C>('/api/card', { folderId, name, front, back }),
-  snap: () => http<{ nodes: N[]; cards: C[]; revlog: { cardId: string; at: number; rating: number }[] }>('/api/snapshot'),
+  snap: () => http<{ nodes: N[]; cards: C[]; revlog: { cardId: string; at: number; rating: number; interval?: number }[]; dayStart: number }>('/api/snapshot'),
   limit: (id: string, limit: number | null) => http('/api/node/limit', { id, limit }),
   rename: (id: string, name: string) => http('/api/node/rename', { id, name }),
   move: (cards: string[], to: string | null) => http('/api/move', { nodes: [], cards, to }),
@@ -160,6 +160,14 @@ const doneBox = () => page.locator('[aria-label="مرور شده‌ی امروز
 const infoBox = () => page.locator('[role=dialog][aria-label="خطر فراموشی"]')
 const sess = () => page.locator('.session')
 const grade = (name: string) => sess().locator('.grade').filter({ has: page.locator('b', { hasText: new RegExp(`^${name}$`) }) })
+/** «تعیین فاصله دلخواه»: on by default; the older tests want Anki's own intervals, so `rate` turns it off */
+async function setManual(on: boolean) {
+  const btn = sess().locator('.mode')
+  if ((await btn.getAttribute('aria-pressed')) !== String(on)) await btn.click()
+  await until(`manual ${on ? 'on' : 'off'}`, async () => (await btn.getAttribute('aria-pressed')) === String(on))
+}
+const manualOn = () => setManual(true)
+const manualOff = () => setManual(false)
 const nextBtn = () => sess().locator('.next')
 const undoBtn = () => page.getByRole('button', { name: 'برگرداندن آخرین نمره' })
 const closeBtn = () => page.getByRole('button', { name: 'خروج از مرور' })
@@ -194,6 +202,7 @@ async function flip() {
 }
 /** shows the back if needed, gives the grade and goes on; waits for the next card or the end */
 async function rate(name: 'دوباره' | 'سخت' | 'خوب' | 'آسان') {
+  await manualOff() // these tests are about Anki's own schedule, not a chosen interval
   if (!(await grade(name).isEnabled())) await flip()
   await grade(name).click()
   const before = (await sessFrac())[0]
@@ -975,6 +984,7 @@ test('G2', 'under each grade: the interval Anki gives for it', async () => {
   await open()
   const want = ((await api.next(null)).delays ?? []).map(intervalLabel)
   await startReview('کارت‌های بیرون پوشه‌ها')
+  await manualOff() // the chosen-interval mode is on by default and hides them
   eq('labels', await sess().locator('.grade small').allInnerTexts(), want)
 })
 test('G3', 'choosing a grade: it lights up, the others dim, «next» turns on', async () => {
@@ -1014,6 +1024,7 @@ test('G6', 'two quick taps on «next»: one grade only', async () => {
   await api.card(null, 'دو')
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
+  await manualOff()
   await flip()
   await grade('خوب').click()
   await nextBtn().evaluate((b) => {
@@ -1043,6 +1054,7 @@ test('G8', 'saving the grade fails: «نمره ثبت نشد», the same card wi
   await api.card(null, 'یک')
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
+  await manualOff()
   await flip()
   await grade('خوب').click()
   await failing('**/api/answer', async () => {
@@ -1106,6 +1118,53 @@ test('G11', 'the 900th review: closing the review switches FSRS on (message); th
   await open()
   const at80 = await settledPct()
   ok(`lower goal, lower risk: ${at90} → ${at80}`, at80 < at90)
+})
+test('G12', 'manual interval (on by default): no intervals under the grades; the chosen days set the next review', async () => {
+  const c = await api.card(null, 'یک')
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('manual on by default', await sess().locator('.mode').getAttribute('aria-pressed'), 'true')
+  eq('a days input', await sess().locator('.days input').count(), 1)
+  await flip()
+  eq('no intervals under the grades', await sess().locator('.grade small').count(), 0)
+  await manualOff()
+  eq('intervals return with Anki’s own mode', await sess().locator('.grade small').count(), 4)
+  await manualOn()
+  eq('hidden again', await sess().locator('.grade small').count(), 0)
+  await sess().locator('.days input').fill('7')
+  await grade('خوب').click()
+  await nextBtn().click()
+  await finish().waitFor()
+  const after = (await api.snap()).cards.find((x) => x.id === c.id)!
+  eq('interval stored', after.interval, 7)
+  eq('a review card', after.state, 'review')
+  const days = (after.due - Date.now()) / (DAY * 1000)
+  ok(`due in about a week: ${days.toFixed(2)}`, days > 6 && days < 8)
+  eq('one review in the log', (await api.snap()).revlog.length, 1)
+})
+test('G13', 'the history chart: the card’s start, a point per review, the days between them and the difficulty axis', async () => {
+  const c = await api.card(null, 'یک')
+  // three reviews, days apart: the test clock moves the log (the card's own start stays where it was made)
+  await http('/api/answer', { cardId: c.id, rating: 3, millis: 3000, days: 1 })
+  await api.shift(-5 * DAY)
+  await http('/api/answer', { cardId: c.id, rating: 2, millis: 3000, days: 1 })
+  await api.shift(-3 * DAY)
+  await http('/api/answer', { cardId: c.id, rating: 4, millis: 3000, days: 0 })
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
+  const box = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
+  await box.waitFor()
+  eq('card name', await box.locator('.title p').innerText(), 'یک')
+  eq('the start and a dot per review', await box.locator('.dot').count(), 4)
+  eq('a line between each two', await box.locator('.seg').count(), 3)
+  eq('the days between the points', await box.locator('.gap').allTextContents(), ['همان روز', '۳ روز', '۵ روز'])
+  eq('the difficulty axis', await box.locator('.y').allTextContents(), ['دوباره', 'سخت', 'خوب', 'آسان'])
+  eq('the time axis from the start', await box.locator('.xlab').allTextContents(), ['شروع', 'روز ۰', 'روز ۳', 'روز ۸'])
+  ok('the count', (await box.locator('.foot').innerText()).includes('۳ مرور ثبت شده'))
+  eq('back closes the chart only', await back(), true)
+  await box.waitFor({ state: 'detached' })
+  eq('the review is still open', await sess().count(), 1)
 })
 
 // ---------- U: taking a grade back
@@ -1287,7 +1346,8 @@ test('Z3', 'only cards for later days: «فردا» / «n روز دیگر»', as
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
   await rate('خوب')
-  eq('tomorrow', await sess().locator('.next-due b').innerText(), 'فردا')
+  // Anki's next day starts at its own hour: early in the morning "tomorrow" can still be today's date
+  eq('next day', await sess().locator('.next-due b').innerText(), dueLabel((await cardNamed('یک')).due))
   await undo()
   await rate('آسان')
   ok('days', /روز دیگر$/.test(await sess().locator('.next-due b').innerText()))
@@ -1302,7 +1362,7 @@ test('Z4', 'new cards held back by the daily limit: «فردا»; no more new ca
   await rate('آسان')
   await rate('آسان')
   eq('end', await finish().innerText(), 'مرور این پوشه تمام شد')
-  eq('next', await sess().locator('.next-due b').innerText(), 'فردا')
+  eq('next', await sess().locator('.next-due b').innerText(), dueLabel((await api.snap()).dayStart + 86_400_000))
   await closeReview()
   eq('no tile', await page.locator('.rem-card').count(), 0)
 })
@@ -1592,6 +1652,7 @@ test('X15', 'a paste still running in the info tab, then a review and undo: the 
   await page.locator('.actions .btn').filter({ has: page.locator('.short', { hasText: /^پیست$/ }) }).click()
   await page.getByRole('button', { name: /مرورها/ }).first().click()
   await startReview('الف')
+  await manualOff()
   await flip()
   // the «در حال چسباندن…» message covers part of the buttons; the rest can still be tapped
   await grade('خوب').evaluate((b) => (b as HTMLButtonElement).click())
@@ -1857,6 +1918,7 @@ test('M9', 'the same card again the same day from the brain: practice only, the 
   await review()
   ok('says it is practice', (await sess().locator('.practice').count()) === 1)
   await flip()
+  await manualOff() // practice leaves the schedule alone only with Anki's own intervals
   eq('no intervals on the buttons', await sess().locator('.grade small').first().innerText(), 'تمرین')
   await rate('آسان')
   eq('second: practice', await finish().innerText(), 'تمرین انجام شد')
