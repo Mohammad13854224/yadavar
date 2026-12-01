@@ -45,7 +45,8 @@
   let zoomUrl = $state<string | null>(null)
   /** «تعیین فاصله دلخواه»: the day comes from the input, not from the grade. On by default. */
   let manual = $state(true)
-  let manualDays = $state(1)
+  /** an emptied number input hands us null (or undefined/'' on some browsers), not 0 */
+  let manualDays = $state<number | null>(1)
   let showHistory = $state(false)
   let frontView = $state<SideView>()
   let backView = $state<SideView>()
@@ -116,14 +117,23 @@
     if (seenBack) selected = r
   }
 
+  /** the days in the manual box; null = empty or not a valid number (nothing may be scheduled then) */
+  function manualDaysValue(): number | null {
+    const raw = manualDays as number | string | null | undefined
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n < 0) return null
+    return Math.max(0, Math.min(36_500, Math.round(n)))
+  }
+
   async function nextCard() {
     const c = card
     if (!c || !selected || busy) return
     let days: number | null = null
     if (manual) {
-      const n = Number(manualDays)
-      if (!Number.isFinite(n) || n < 0) return app.toast('فاصله را به روز وارد کن')
-      days = Math.max(0, Math.min(36_500, Math.round(n)))
+      const chosen = manualDaysValue()
+      if (chosen === null) return app.toast('فاصله را به روز وارد کن')
+      days = chosen
     }
     busy = true
     try {

@@ -1125,14 +1125,29 @@ test('G12', 'manual interval (on by default): no intervals under the grades; the
   await startReview('کارت‌های بیرون پوشه‌ها')
   eq('manual on by default', await sess().locator('.mode').getAttribute('aria-pressed'), 'true')
   eq('a days input', await sess().locator('.days input').count(), 1)
+  // a card with no reviews yet: the chart still shows its start, plus a clean hint (no broken empty chart)
+  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
+  const emptyBox = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
+  await emptyBox.waitFor()
+  eq('only the start point', await emptyBox.locator('.dot').count(), 1)
+  eq('no segments yet', await emptyBox.locator('.seg').count(), 0)
+  ok('the empty hint', (await emptyBox.locator('.empty').innerText()).includes('هنوز مروری ثبت نشده'))
+  eq('back closes the chart', await back(), true)
+  await emptyBox.waitFor({ state: 'detached' })
   await flip()
   eq('no intervals under the grades', await sess().locator('.grade small').count(), 0)
   await manualOff()
   eq('intervals return with Anki’s own mode', await sess().locator('.grade small').count(), 4)
   await manualOn()
   eq('hidden again', await sess().locator('.grade small').count(), 0)
-  await sess().locator('.days input').fill('7')
   await grade('خوب').click()
+  // an emptied box must ask for the days instead of silently scheduling the card for today (0 days)
+  await sess().locator('.days input').fill('')
+  await nextBtn().click()
+  await toastSays('فاصله را به روز وارد کن')
+  eq('nothing was answered', (await api.snap()).revlog.length, 0)
+  eq('still the same card on screen', await sess().count(), 1)
+  await sess().locator('.days input').fill('7')
   await nextBtn().click()
   await finish().waitFor()
   const after = (await api.snap()).cards.find((x) => x.id === c.id)!
@@ -1162,9 +1177,35 @@ test('G13', 'the history chart: the card’s start, a point per review, the days
   eq('the difficulty axis', await box.locator('.y').allTextContents(), ['دوباره', 'سخت', 'خوب', 'آسان'])
   eq('the time axis from the start', await box.locator('.xlab').allTextContents(), ['شروع', 'روز ۰', 'روز ۳', 'روز ۸'])
   ok('the count', (await box.locator('.foot').innerText()).includes('۳ مرور ثبت شده'))
+  // the dialog opens on the newest reviews, never on the oldest ones
+  ok(
+    'scrolled to the far right',
+    await box.locator('.chart-wrap').evaluate((e) => {
+      const el = e as HTMLElement
+      return el.scrollLeft + el.clientWidth >= el.scrollWidth - 2
+    }),
+  )
   eq('back closes the chart only', await back(), true)
   await box.waitFor({ state: 'detached' })
   eq('the review is still open', await sess().count(), 1)
+})
+test('G14', 'a long history: the chart opens at the newest reviews (scrolled to the far right)', async () => {
+  const c = await api.card(null, 'یک')
+  // eight reviews: enough points that the chart is wider than the dialog on a phone
+  for (let i = 0; i < 7; i++) await http('/api/answer', { cardId: c.id, rating: 3, millis: 1000, days: 1 })
+  await http('/api/answer', { cardId: c.id, rating: 3, millis: 1000, days: 0 }) // due today, so it can be opened
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
+  const box = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
+  await box.waitFor()
+  eq('the start and a dot per review', await box.locator('.dot').count(), 9)
+  const scroll = await box.locator('.chart-wrap').evaluate((e) => {
+    const el = e as HTMLElement
+    return { left: el.scrollLeft, max: el.scrollWidth - el.clientWidth }
+  })
+  ok(`wider than the dialog: ${scroll.max}px hidden`, scroll.max > 100)
+  ok(`opened at the newest reviews: ${scroll.left} of ${scroll.max}`, scroll.left >= scroll.max - 2)
 })
 
 // ---------- U: taking a grade back
