@@ -691,11 +691,14 @@ class AppStore {
     return r
   }
 
-  /** Give Anki the grade (1 again, 2 hard, 3 good, 4 easy); it schedules the card. */
-  async answerCard(cardId: string, rating: 1 | 2 | 3 | 4, millis = 0) {
+  /**
+   * Give Anki the grade (1 again, 2 hard, 3 good, 4 easy); it schedules the card.
+   * `days` (manual interval): after grading, the next review is moved to exactly this many days from today.
+   */
+  async answerCard(cardId: string, rating: 1 | 2 | 3 | 4, millis = 0, days?: number | null) {
     await this.flush()
     // in line with the tree actions (a paste still running): Anki's undo stack keeps them in the order they were done
-    const r = await this.serial(() => api.answer(cardId, rating, millis))
+    const r = await this.serial(() => api.answer(cardId, rating, millis, days))
     this.put(r.card)
     if (r.practice) return { card: r.card, practice: true } // nothing changed in Anki
     this.revlog = [...this.revlog, ...r.revlog]

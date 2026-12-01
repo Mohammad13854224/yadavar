@@ -1,13 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { onBack } from '../lib/back'
-  import { dueLabel, fa, intervalLabel } from '../lib/format'
+  import { DAY, dueLabel, fa, intervalLabel } from '../lib/format'
   import { hasLines, sideCrop, sidePaper } from '../lib/sides'
   import { app } from '../lib/store.svelte'
   import type { Card } from '../lib/types'
   import Icon from './Icon.svelte'
   import SideView from './SideView.svelte'
   import ImageZoom from './ImageZoom.svelte'
+  import ReviewHistory from './ReviewHistory.svelte'
 
   type Rating = 1 | 2 | 3 | 4
   /** folderId null = the cards at the top level (home); cardId: just this one card (a neuron picked in the brain) */
@@ -42,6 +43,10 @@
   let seenBack = $state(false) // the back was seen at least once -> grade buttons appear
   let selected = $state<Rating | null>(null)
   let zoomUrl = $state<string | null>(null)
+  /** «تعیین فاصله دلخواه»: the day comes from the input, not from the grade. On by default. */
+  let manual = $state(true)
+  let manualDays = $state(1)
+  let showHistory = $state(false)
   let frontView = $state<SideView>()
   let backView = $state<SideView>()
   let shownAt = Date.now() // when the card on screen appeared (Anki records the time taken)
@@ -49,6 +54,8 @@
 
   const card = $derived<Card | undefined>(app.card(currentId))
   const labels = $derived(delays.map(intervalLabel))
+  /** the reviews of the card on screen, oldest first (the chart's points) */
+  const cardHistory = $derived(currentId ? app.revlog.filter((r) => r.cardId === currentId) : [])
   // every side is shown exactly as big as it was made in the editor
   const frontSize = $derived(card ? sidePaper(card, 'front') : { w: 560, h: 380 })
   const backSize = $derived(card ? sidePaper(card, 'back') : { w: 560, h: 380 })
@@ -112,9 +119,15 @@
   async function nextCard() {
     const c = card
     if (!c || !selected || busy) return
+    let days: number | null = null
+    if (manual) {
+      const n = Number(manualDays)
+      if (!Number.isFinite(n) || n < 0) return app.toast('فاصله را به روز وارد کن')
+      days = Math.max(0, Math.min(36_500, Math.round(n)))
+    }
     busy = true
     try {
-      const r = await app.answerCard(c.id, selected, Date.now() - shownAt)
+      const r = await app.answerCard(c.id, selected, Date.now() - shownAt, days)
       history.push({ cardId: c.id, rating: selected, practice: r.practice })
       undoable = Math.min(UNDO_MAX, undoable + 1)
       answered++
@@ -151,10 +164,23 @@
     }
   }
 
+  /** a sensible starting number for the manual input: Anki's own «خوب» interval, or one day */
+  function suggestedDays() {
+    const good = delays[2] ?? 0
+    if (good >= DAY) return Math.max(1, Math.round(good / DAY))
+    return 1
+  }
+
+  function toggleManual() {
+    manual = !manual
+    if (manual) manualDays = suggestedDays()
+  }
+
   function resetCard() {
     flipped = false
     seenBack = false
     selected = null
+    if (manual) manualDays = suggestedDays()
     shownAt = Date.now()
     turn++
   }
@@ -165,12 +191,23 @@
     onclose()
   }
 
-  // the back button: a zoomed picture first, then the review itself
-  $effect(() => onBack(() => (zoomUrl ? (zoomUrl = null) : close(), true)))
+  // the back button: a zoomed picture or the history first, then the review itself
+  $effect(() =>
+    onBack(() => {
+      if (zoomUrl) zoomUrl = null
+      else if (showHistory) showHistory = false
+      else close()
+      return true
+    }),
+  )
 
   function onKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return
     if (zoomUrl) return
+    if (showHistory) {
+      if (e.key === 'Escape') showHistory = false
+      return
+    }
     if (e.key === 'Escape') return close()
     if (e.key === 'z' || e.key === 'Z') return undo()
     if (!card) return
@@ -241,7 +278,30 @@
         </section>
 
         <section class="block">
-          <h4>میزان سختی</h4>
+          <button class="history" onclick={() => (showHistory = true)} aria-label="تاریخچه مرور این کارت">
+            <span class="h-ic"><Icon name="status" size={17} /></span>
+            <span class="h-txt"><b>تاریخچه مرور</b><small>نمودار سختی و فاصله‌های این کارت</small></span>
+            <Icon name="chevron" size={16} stroke={2.4} />
+          </button>
+
+          <div class="mode-row">
+            <h4>میزان سختی</h4>
+            <button class="mode" class:on={manual} aria-pressed={manual} onclick={toggleManual}>
+              <span class="switch"><i></i></span>
+              تعیین فاصله دلخواه
+            </button>
+          </div>
+
+          {#if manual}
+            <label class="days">
+              <span>فاصله تا مرور بعدی</span>
+              <span class="days-input">
+                <input type="number" min="0" max="36500" step="1" bind:value={manualDays} aria-label="فاصله تا مرور بعدی به روز" />
+                <b>روز</b>
+              </span>
+            </label>
+          {/if}
+
           <div class="grades" class:locked={!seenBack}>
             {#each grades as g, i (g.rating)}
               <button
@@ -256,13 +316,14 @@
                 }}
               >
                 <b>{g.name}</b>
-                <small>{practice ? 'تمرین' : labels[i]}</small>
+                {#if !manual}<small>{practice ? 'تمرین' : labels[i]}</small>{/if}
                 <kbd>{fa(g.rating)}</kbd>
               </button>
             {/each}
           </div>
           {#if !seenBack}<p class="need">بعد از دیدن پشت کارت فعال می‌شود</p>{/if}
-          {#if practice}<p class="practice">این کارت امروز مرور شده؛ این بار فقط تمرین است و زمان مرور بعدی‌اش عوض نمی‌شود.</p>{/if}
+          {#if practice && !manual}<p class="practice">این کارت امروز مرور شده؛ این بار فقط تمرین است و زمان مرور بعدی‌اش عوض نمی‌شود.</p>{/if}
+          {#if practice && manual}<p class="practice">این کارت امروز مرور شده؛ با تعیین فاصله دلخواه، زمان مرور بعدی‌اش عوض می‌شود.</p>{/if}
         </section>
 
         <ul class="tips">
@@ -327,6 +388,10 @@
     </div>
   {/if}
 </div>
+
+{#if showHistory && card}
+  <ReviewHistory {card} entries={cardHistory} onclose={() => (showHistory = false)} />
+{/if}
 
 <style>
   .session {
@@ -440,6 +505,145 @@
     font-size: 13px;
     font-weight: 700;
     color: var(--primary-text);
+  }
+  .history {
+    font: inherit;
+    color: inherit;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    cursor: pointer;
+    text-align: start;
+    transition: 0.2s;
+  }
+  .history:hover {
+    border-color: var(--primary);
+    background: var(--surface-3);
+  }
+  .h-ic {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+    color: var(--primary-text);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .h-txt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .h-txt b {
+    font-size: 12.5px;
+    font-weight: 800;
+  }
+  .h-txt small {
+    font-size: 10.5px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .mode {
+    font: inherit;
+    color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: 0.2s;
+  }
+  .mode.on {
+    color: var(--primary-text);
+    border-color: color-mix(in srgb, var(--primary) 45%, var(--line));
+    background: color-mix(in srgb, var(--primary) 10%, var(--surface-2));
+  }
+  .switch {
+    width: 26px;
+    height: 15px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    border: 1px solid var(--line);
+    position: relative;
+    flex: none;
+    transition: 0.2s;
+  }
+  .switch i {
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: 0.2s;
+  }
+  .mode.on .switch {
+    background: var(--primary);
+    border-color: var(--primary);
+  }
+  .mode.on .switch i {
+    left: 12px;
+    background: #fff;
+  }
+  .days {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 13px;
+    border: 1px dashed color-mix(in srgb, var(--primary) 35%, var(--line));
+    background: color-mix(in srgb, var(--primary) 5%, var(--surface));
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-dim);
+  }
+  .days-input {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--primary-text);
+  }
+  .days-input input {
+    width: 64px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    border: 1px solid var(--line-2);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-weight: 800;
+    text-align: center;
+  }
+  .days-input input:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent);
+  }
+  .days-input b {
+    font-size: 11px;
+    font-weight: 700;
   }
   .count {
     display: flex;
@@ -850,6 +1054,20 @@
     .tips,
     .need {
       display: none;
+    }
+    .history {
+      padding: 7px 10px;
+    }
+    .h-ic {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+    }
+    .h-txt small {
+      display: none;
+    }
+    .days {
+      padding: 6px 9px;
     }
     .grades {
       grid-template-columns: repeat(4, minmax(0, 1fr));

@@ -74,8 +74,11 @@ export interface Api {
   /** a folder's own daily new-card limit (null = none) */
   setNewLimit(id: string, limit: number | null): Promise<unknown>
   updateCard(id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }): Promise<Card>
-  /** `millis`: how long the card was on screen (Anki records it in the review log) */
-  answer(cardId: string, rating: number, millis: number): Promise<{ card: Card; revlog: ReviewLogEntry[]; practice?: boolean }>
+  /**
+   * `millis`: how long the card was on screen (Anki records it in the review log).
+   * `days`: when given, the next review is moved to exactly this many days from today (manual interval).
+   */
+  answer(cardId: string, rating: number, millis: number, days?: number | null): Promise<{ card: Card; revlog: ReviewLogEntry[]; practice?: boolean }>
   undo(): Promise<{ ok?: boolean }>
   redo(): Promise<{ ok?: boolean }>
   /** Cut + paste into a folder (null = the top level): folders are renamed into it, cards change deck; both keep their schedule. */

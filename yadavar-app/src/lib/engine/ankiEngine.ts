@@ -494,8 +494,8 @@ export class AnkiEngine implements Api {
   }
 
   private async revlog(): Promise<ReviewLogEntry[]> {
-    const rows = await this.sql('select id, cid, ease from revlog where ease between 1 and 4 order by id')
-    return rows.map((r) => ({ cardId: String(r[1]), at: Number(r[0]), rating: Number(r[2]) as 1 | 2 | 3 | 4 }))
+    const rows = await this.sql('select id, cid, ease, ivl from revlog where ease between 1 and 4 order by id')
+    return rows.map((r) => ({ cardId: String(r[1]), at: Number(r[0]), rating: Number(r[2]) as 1 | 2 | 3 | 4, interval: Number(r[3]) }))
   }
 
   async saveSettings(s: Settings) {
@@ -610,29 +610,43 @@ export class AnkiEngine implements Api {
     return { card: await this.cardById(cid), delays: this.delaysOf(first.states ?? {}), counts }
   }
 
-  async answer(cardId: string, rating: number, millis: number) {
-    if (await this.isPractice(Number(cardId))) return { card: await this.cardById(Number(cardId)), revlog: [] as ReviewLogEntry[], practice: true }
-    const states = await this.rpc.call('getSchedulingStates', { cid: Number(cardId) })
-    const chosen = [states.again, states.hard, states.good, states.easy][rating - 1]
-    const top = await this.rpc.call('getQueuedCards', { fetchLimit: 1, intradayLearningOnly: false })
-    if (String(top.cards?.[0]?.card?.id) === String(cardId)) {
-      await this.rpc.call('answerCard', {
-        cardId: Number(cardId),
-        currentState: states.current,
-        newState: chosen,
-        rating: rating - 1,
-        answeredAtMillis: Date.now(),
-        millisecondsTaken: Math.max(0, Math.min(Math.round(millis), 60_000)),
-      })
-    } else {
-      // A folder is studied on its own, but Anki's queue for its deck also holds the subfolders' cards: when one of
-      // those is ahead, Anki would refuse an answer for this card (and a refused answer wipes Anki's undo history).
-      // "Grade now" (what Anki's card browser uses) applies the very same scheduling states as one undo step; it only
-      // does not record the seconds spent (writing them into the review log by hand would also wipe the undo history).
-      await this.rpc.call('gradeNow', { cardIds: [Number(cardId)], rating: rating - 1 })
+  async answer(cardId: string, rating: number, millis: number, days?: number | null) {
+    // A manual interval is an explicit request: even a card that was already reviewed today gets its new date.
+    const manual = days != null
+    if (!manual && (await this.isPractice(Number(cardId)))) {
+      return { card: await this.cardById(Number(cardId)), revlog: [] as ReviewLogEntry[], practice: true }
     }
-    const rows = await this.sql('select id, cid, ease from revlog where cid = ? order by id desc limit 1', [Number(cardId)])
-    const last: ReviewLogEntry[] = rows.length ? [{ cardId: String(rows[0][1]), at: Number(rows[0][0]), rating: Number(rows[0][2]) as 1 | 2 | 3 | 4 }] : []
+    await this.tx(async () => {
+      const states = await this.rpc.call('getSchedulingStates', { cid: Number(cardId) })
+      const chosen = [states.again, states.hard, states.good, states.easy][rating - 1]
+      const top = await this.rpc.call('getQueuedCards', { fetchLimit: 1, intradayLearningOnly: false })
+      if (String(top.cards?.[0]?.card?.id) === String(cardId)) {
+        await this.rpc.call('answerCard', {
+          cardId: Number(cardId),
+          currentState: states.current,
+          newState: chosen,
+          rating: rating - 1,
+          answeredAtMillis: Date.now(),
+          millisecondsTaken: Math.max(0, Math.min(Math.round(millis), 60_000)),
+        })
+      } else {
+        // A folder is studied on its own, but Anki's queue for its deck also holds the subfolders' cards: when one of
+        // those is ahead, Anki would refuse an answer for this card (and a refused answer wipes Anki's undo history).
+        // "Grade now" (what Anki's card browser uses) applies the very same scheduling states as one undo step; it only
+        // does not record the seconds spent (writing them into the review log by hand would also wipe the undo history).
+        await this.rpc.call('gradeNow', { cardIds: [Number(cardId)], rating: rating - 1 })
+      }
+      if (manual) {
+        // Anki's own "set due date": the card becomes a review card due exactly `days` from today. The `!` makes Anki
+        // also store the chosen interval itself (not its previous one).
+        const n = Math.max(0, Math.min(36_500, Math.round(Number(days))))
+        await this.rpc.call('setDueDate', { cardIds: [Number(cardId)], days: `${n}!` })
+      }
+    })
+    const rows = await this.sql('select id, cid, ease, ivl from revlog where cid = ? and ease between 1 and 4 order by id desc limit 1', [Number(cardId)])
+    const last: ReviewLogEntry[] = rows.length
+      ? [{ cardId: String(rows[0][1]), at: Number(rows[0][0]), rating: Number(rows[0][2]) as 1 | 2 | 3 | 4, interval: Number(rows[0][3]) }]
+      : []
     return { card: await this.cardById(Number(cardId)), revlog: last }
   }
 

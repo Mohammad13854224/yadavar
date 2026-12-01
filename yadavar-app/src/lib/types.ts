@@ -117,6 +117,8 @@ export interface ReviewLogEntry {
   at: number
   /** 1 = again, 2 = hard, 3 = good, 4 = easy */
   rating: 1 | 2 | 3 | 4
+  /** the interval (days) Anki recorded for this answer; missing on older logs */
+  interval?: number
 }
 
 export type ThemeChoice = 'dark' | 'light' | 'system'
