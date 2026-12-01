@@ -17,7 +17,9 @@
   /** The start of the card (x = 0), then one point per review. */
   const points = $derived.by(() => {
     const sorted = [...entries].sort((a, b) => a.at - b.at)
-    const start = card.createdAt || sorted[0]?.at || Date.now()
+    // a review can be older than the card itself (imported decks, a changed clock): start at the earliest moment
+    const earliest = Math.min(card.createdAt || Infinity, sorted[0]?.at ?? Infinity)
+    const start = Number.isFinite(earliest) ? earliest : Date.now()
     return [
       { at: start, day: 0, rating: null as Rating | null },
       ...sorted.map((e) => ({ at: e.at, day: Math.max(0, Math.round((e.at - start) / DAY)), rating: e.rating as Rating | null })),
@@ -57,6 +59,12 @@
   })
   const gapLabel = (days: number) => (days === 0 ? 'همان روز' : `${fa(days)} روز`)
   const dotLabel = (day: number, rating: Rating | null) => (rating === null ? 'شروع' : `روز ${fa(day)}`)
+
+  /** the scrolling frame: a card with many reviews opens at the newest ones, not at its first day */
+  let wrap = $state<HTMLDivElement | null>(null)
+  $effect(() => {
+    if (wrap && reviewCount) wrap.scrollLeft = wrap.scrollWidth
+  })
 </script>
 
 <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && onclose()}>
@@ -76,7 +84,11 @@
       {/each}
     </div>
 
-    <div class="chart-wrap" dir="ltr">
+    {#if !reviewCount}
+      <p class="empty">هنوز مروری ثبت نشده؛ اولین مرور این کارت همین‌جا نشان داده می‌شود.</p>
+    {/if}
+
+    <div class="chart-wrap" dir="ltr" bind:this={wrap}>
       <svg viewBox="0 0 {chart.W} {H}" style:min-width="{chart.W}px" style:height="{H}px" role="img" aria-label="نمودار تاریخچه مرور">
         {#each ratings as r (r)}
           <line x1={PAD.l} x2={chart.W - PAD.r} y1={chart.yOf(r)} y2={chart.yOf(r)} class="grid" />
@@ -192,6 +204,17 @@
   }
   .chip.start {
     --tone: var(--muted);
+  }
+  .empty {
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px dashed var(--line-2);
+    background: var(--surface-2);
+    text-align: center;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.8;
+    color: var(--muted);
   }
   .chart-wrap {
     overflow-x: auto;
