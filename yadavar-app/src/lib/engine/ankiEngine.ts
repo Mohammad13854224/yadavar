@@ -1,5 +1,5 @@
 import type { Api, FsrsStatus, NextCard, ServerSnapshot, Stats } from '../data/apiTypes'
-import type { Card, CardLayout, CardSide, ReviewLogEntry, Settings, TreeNode } from '../types'
+import type { Card, CardLayout, CardSide, ParentCardMeta, ReviewLogEntry, Settings, TreeNode } from '../types'
 import { BackendRpcError, ErrorKind, Rpc, type Transport } from './rpc'
 
 /**
@@ -44,11 +44,13 @@ export interface MediaStore {
  * The card's pictures and sounds written the way Anki recognises them (<img src>, [sound:]), kept in the hidden Extra
  * field: Anki's own tools (Check Media in Anki or AnkiDroid) then know the files are used and never clear them.
  */
-const mediaRefs = (extra: Json) =>
-  [...(extra.fw ?? []), ...(extra.bw ?? [])]
+const mediaRefs = (extra: Json) => {
+  const parentWidgets: Json[] = (extra.parent?.cards ?? []).flatMap((c: Json) => [...(c.front?.widgets ?? []), ...(c.back?.widgets ?? [])])
+  return [...(extra.fw ?? []), ...(extra.bw ?? []), ...parentWidgets]
     .filter((w: Json) => w.mediaId && (w.kind === 'image' || w.kind === 'audio'))
     .map((w: Json) => (w.kind === 'audio' ? `[sound:${w.mediaId}]` : `<img src='${w.mediaId}'>`))
     .join('')
+}
 
 /**
  * The chance (0..1) of remembering a review card right now: from its FSRS memory state when there is one, otherwise
@@ -369,6 +371,7 @@ export class AnkiEngine implements Api {
       front: { html: fields[1] || EMPTY_SIDE, widgets: extra.fw ?? [] },
       back: { html: fields[2] || EMPTY_SIDE, widgets: extra.bw ?? [] },
       layout: extra.layout,
+      parent: extra.parent,
       state: type === 0 ? 'new' : type === 2 ? 'review' : type === 1 || type === 3 ? 'learning' : 'new',
       ready: this.isReady(c, today, collapse),
       parked: queue < 0,
@@ -413,18 +416,36 @@ export class AnkiEngine implements Api {
       if (n <= 0) continue
       for (const r of await this.sql('select id from cards where did = ? and queue = 0 order by due, id limit ?', [did, n])) allowed.add(Number(r[0]))
     }
+    // parent cards carry their child cards in Extra: the list only needs the parent card itself, but its
+    // child statistics are already known here (the full pages are loaded when the parent is opened)
+    const parents = new Map<number, ParentCardMeta>()
+    const parentRows = await this.sql(
+      "select c.id, n.flds from cards c join notes n on n.id = c.nid where n.mid = ? and n.flds like ?",
+      [this.notetypeId, '%"parent"%'],
+    )
+    for (const [cid, flds] of parentRows as [number, string][]) {
+      try {
+        const extra = JSON.parse(String(flds).split('\x1f')[3] || '{}')
+        // a question card stays one even before its first question is added
+        if (extra.parent && typeof extra.parent === 'object') parents.set(Number(cid), extra.parent as ParentCardMeta)
+      } catch {
+        /* not a parent card */
+      }
+    }
     return rows.map((r) => {
       const c = this.cardFrom(r, today, cutoff, collapse)
       const [id, , did, , , queue] = r as number[]
       if (queue === 0 && left.has(did) && !allowed.has(id)) c.ready = false
-      return { ...c, front: { html: EMPTY_SIDE, widgets: [] }, back: { html: EMPTY_SIDE, widgets: [] }, layout: undefined, light: true }
+      const parent = parents.get(id)
+      return { ...c, front: { html: EMPTY_SIDE, widgets: [] }, back: { html: EMPTY_SIDE, widgets: [] }, layout: undefined, ...(parent ? { parent } : {}), light: true }
     })
   }
 
   /** The four fields of a new note (Name, Front, Back, Extra) from a card payload. */
-  private noteFields(body: { name: string; front: CardSide; back: CardSide; layout?: CardLayout }): string[] {
+  private noteFields(body: { name: string; front: CardSide; back: CardSide; layout?: CardLayout; parent?: ParentCardMeta }): string[] {
     const extra: Json = { fw: body.front.widgets, bw: body.back.widgets }
     if (body.layout) extra.layout = body.layout
+    if (body.parent) extra.parent = body.parent
     extra.media = mediaRefs(extra)
     return [body.name, body.front.html, body.back.html, JSON.stringify(extra)]
   }
@@ -455,6 +476,7 @@ export class AnkiEngine implements Api {
       extra.bw = body.back.widgets
     }
     if ('layout' in body) extra.layout = body.layout
+    if ('parent' in body) extra.parent = body.parent
     extra.media = mediaRefs(extra)
     note.fields[3] = JSON.stringify(extra)
     if (cardId === null) {
@@ -466,13 +488,16 @@ export class AnkiEngine implements Api {
     return cardId
   }
 
-  async createCard(folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout): Promise<Card> {
+  async createCard(folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout, parent?: ParentCardMeta): Promise<Card> {
     await this.init()
-    const id = await this.writeNote(null, deckOf(folderId), layout ? { name, front, back, layout } : { name, front, back })
+    const body: Json = { name, front, back }
+    if (layout) body.layout = layout
+    if (parent) body.parent = parent
+    const id = await this.writeNote(null, deckOf(folderId), body)
     return this.cardById(id)
   }
 
-  async updateCard(id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }): Promise<Card> {
+  async updateCard(id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout; parent?: ParentCardMeta }): Promise<Card> {
     await this.init()
     await this.writeNote(Number(id), null, patch)
     return this.cardById(Number(id))
@@ -610,7 +635,20 @@ export class AnkiEngine implements Api {
     return { card: await this.cardById(cid), delays: this.delaysOf(first.states ?? {}), counts }
   }
 
-  async answer(cardId: string, rating: number, millis: number, days?: number | null) {
+  /** Anki's "set due date" without "!": due `days` from today (Anki makes the interval the real gap since the last review). Review cards only. */
+  private async pullDue(ids: number[], days: number) {
+    const keep: number[] = []
+    for (const id of ids) if (Number((await this.sql('select type from cards where id = ?', [id]))[0]?.[0]) === 2) keep.push(id)
+    if (keep.length) await this.rpc.call('setDueDate', { cardIds: keep, days: String(Math.max(0, Math.min(36_500, Math.round(days)))) })
+  }
+
+  async pullToToday(ids: string[]) {
+    await this.init()
+    await this.tx(() => this.pullDue(ids.map(Number), 0))
+    return { ok: true }
+  }
+
+  async answer(cardId: string, rating: number, millis: number, days?: number | null, parent?: ParentCardMeta, pulls?: { id: string; days: number }[]) {
     // A manual interval is an explicit request: even a card that was already reviewed today gets its new date.
     const manual = days != null
     if (!manual && (await this.isPractice(Number(cardId)))) {
@@ -642,6 +680,10 @@ export class AnkiEngine implements Api {
         const n = Math.max(0, Math.min(36_500, Math.round(Number(days))))
         await this.rpc.call('setDueDate', { cardIds: [Number(cardId)], days: `${n}!` })
       }
+      // the parent's child statistics go in the same undo step as the grade: taking the grade back takes them back too
+      if (parent) await this.writeNote(Number(cardId), null, { parent })
+      // a question card's linked cards come sooner when the question went badly
+      for (const p of pulls ?? []) await this.pullDue([Number(p.id)], p.days)
     })
     const rows = await this.sql('select id, cid, ease, ivl from revlog where cid = ? and ease between 1 and 4 order by id desc limit 1', [Number(cardId)])
     const last: ReviewLogEntry[] = rows.length

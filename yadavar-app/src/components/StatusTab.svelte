@@ -4,6 +4,7 @@
   import { DAY, fa, formatDate } from '../lib/format'
   import { app } from '../lib/store.svelte'
   import InfoButton from './InfoButton.svelte'
+  import LearningChart from './LearningChart.svelte'
   import LineChart, { type Point } from './LineChart.svelte'
 
   let stats = $state<Stats | null>(null)
@@ -180,6 +181,9 @@
       <div class="empty">در حال خواندن آمار…</div>
     {:else}
       <div class="charts">
+        <!-- how this user learns, from their own reviews -->
+        <LearningChart />
+
         <!-- 3 -->
         <div class="card">
           <div class="head"><h4>تعداد کارت‌ها<InfoButton {...info.counts} /></h4><span class="chip">{fa(countTotal)} کارت</span></div>

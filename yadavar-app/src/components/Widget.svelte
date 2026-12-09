@@ -6,6 +6,7 @@
   import { EMPTY_LINE, TEXT_SIZE } from '../lib/textBlocks'
   import type { MediaWidget } from '../lib/types'
   import Icon from './Icon.svelte'
+  import AudioPlayer from './AudioPlayer.svelte'
 
   type Props = {
     widget: MediaWidget
@@ -454,7 +455,7 @@
     {#if widget.kind === 'image'}
       {#if url}<img src={url} alt="" draggable="false" />{/if}
     {:else if widget.kind === 'audio'}
-      <div class="audio-wrap">{#if url}<audio controls src={url}></audio>{/if}</div>
+      <div class="audio-wrap">{#if url}<AudioPlayer {url} />{/if}</div>
       <!-- not selected: a tap anywhere on the player selects it (its own buttons would swallow the tap) -->
       {#if !selected}<div class="audio-cover"></div>{/if}
     {:else}
@@ -551,10 +552,6 @@
     display: flex;
     align-items: center;
     padding: 0 5px;
-  }
-  audio {
-    width: 100%;
-    height: 40px;
   }
 
   /* selection: purple frame + handles + rotation knob; dashed while the text is being written */

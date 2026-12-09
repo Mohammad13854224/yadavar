@@ -1,4 +1,4 @@
-import type { Card, CardLayout, CardSide, ReviewLogEntry, Settings, TreeNode } from '../types'
+import type { Card, CardLayout, CardSide, ParentCardMeta, ReviewLogEntry, Settings, TreeNode } from '../types'
 import type { Api, FsrsStatus, NextCard, ServerSnapshot, Stats } from './apiTypes'
 
 /**
@@ -30,16 +30,24 @@ export const httpApi: Api = {
   createNode: (parentId: string | null, name: string) => call<TreeNode>('/api/node', { parentId, name }),
   renameNode: (id: string, name: string) => call<{ ok: boolean; name?: string }>('/api/node/rename', { id, name }),
   deleteItems: (nodes: string[], cards: string[]) => call('/api/delete', { nodes, cards }),
-  createCard: (folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout) =>
-    call<Card>('/api/card', { folderId, name, front, back, ...(layout ? { layout } : {}) }),
+  createCard: (folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout, parent?: ParentCardMeta) =>
+    call<Card>('/api/card', { folderId, name, front, back, ...(layout ? { layout } : {}), ...(parent ? { parent } : {}) }),
   importCards: (parentId: string | null, name: string, cards: { name: string; front: CardSide; back: CardSide; layout?: CardLayout }[], newPerDay: number | null) =>
     call<TreeNode>('/api/cards/import', { parentId, name, cards, newPerDay }),
   setNewLimit: (id: string, limit: number | null) => call('/api/node/limit', { id, limit }),
   removeMedia: (names: string[]) => call<{ removed: string[] }>('/api/media/remove', { names }),
-  updateCard: (id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }) =>
+  updateCard: (id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout; parent?: ParentCardMeta }) =>
     call<Card>('/api/card/update', { id, ...patch }),
-  answer: (cardId: string, rating: number, millis: number, days?: number | null) =>
-    call<{ card: Card; revlog: ReviewLogEntry[] }>('/api/answer', { cardId, rating, millis, ...(days == null ? {} : { days }) }),
+  answer: (cardId: string, rating: number, millis: number, days?: number | null, parent?: ParentCardMeta, pulls?: { id: string; days: number }[]) =>
+    call<{ card: Card; revlog: ReviewLogEntry[] }>('/api/answer', {
+      cardId,
+      rating,
+      millis,
+      ...(days == null ? {} : { days }),
+      ...(parent ? { parent } : {}),
+      ...(pulls?.length ? { pulls } : {}),
+    }),
+  pullToToday: (ids: string[]) => call('/api/pull', { ids }),
   undo: () => call<{ ok?: boolean }>('/api/undo', {}),
   redo: () => call<{ ok?: boolean }>('/api/redo', {}),
   moveItems: (nodes: string[], cards: string[], to: string | null) => call('/api/move', { nodes, cards, to }),

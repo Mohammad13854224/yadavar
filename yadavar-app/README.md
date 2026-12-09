@@ -32,4 +32,4 @@ npm run test:info
 
 ## ساخت APK
 
-هر push، در GitHub Actions تست‌ها را اجرا می‌کند و APK می‌سازد. با push کردن یک تگ نسخه (مثل `v1.0.0`)، APK در صفحه‌ی Releases هم منتشر می‌شود. کلید امضا فقط در Secrets مخزن (`SIGNING_KEY`) نگه داشته می‌شود و داخل کد نیست.
+هر push، در GitHub Actions تست‌ها را اجرا می‌کند و APK می‌سازد. با push کردن یک تگ نسخه (مثل `v2.0.0`)، APK در صفحه‌ی Releases هم منتشر می‌شود. کلید امضا فقط در Secrets مخزن (`SIGNING_KEY`) نگه داشته می‌شود و داخل کد نیست.

@@ -6,6 +6,7 @@
   import { app } from '../lib/store.svelte'
   import { parseBlocks, ROW, TEXT_SIZE } from '../lib/textBlocks'
   import type { CardSide, CropBox, MediaWidget } from '../lib/types'
+  import AudioPlayer from './AudioPlayer.svelte'
 
   /**
    * A side of the card in a frame of fixed size: only the cut-out the editor drew around everything (`crop`) is shown,
@@ -90,7 +91,7 @@
         view = v
       },
       // one finger drags anywhere, except on the sound's own controls
-      canPan: (e) => !(e.target as Element).closest('audio'),
+      canPan: (e) => !(e.target as Element).closest('.player'),
     }),
   )
 
@@ -108,10 +109,7 @@
     const url = urls[w.mediaId]
     if (!url || w.kind === 'text') return
     if (w.kind === 'image') onzoom?.(url)
-    else if (!(e.target as Element).closest('audio')) {
-      const a = (e.currentTarget as HTMLElement).querySelector('audio')
-      if (a) a.paused ? a.play() : a.pause()
-    }
+    // a sound: its own player handles every tap
   }
 
   // a text widget's height follows its text
@@ -159,7 +157,7 @@
             {#if w.kind === 'image'}
               <img src={urls[w.mediaId]} alt="" draggable="false" />
             {:else}
-              <audio controls src={urls[w.mediaId]}></audio>
+              <AudioPlayer url={urls[w.mediaId]} />
             {/if}
           {/if}
         </div>
@@ -251,10 +249,6 @@
   .audio {
     display: flex;
     align-items: center;
-  }
-  audio {
-    width: 100%;
-    height: 40px;
   }
 
   .ctl {

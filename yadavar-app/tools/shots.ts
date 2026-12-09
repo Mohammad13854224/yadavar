@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { chromium, type Page } from 'playwright-core'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SERVER = resolve(ROOT, '..', 'ankio-server')
+const SERVER = resolve(ROOT, '..', 'yadavar-server')
 const OUT = resolve(ROOT, '..', '.github', 'assets')
 const DAY = 86400
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -67,7 +67,40 @@ async function seed() {
   await grade(studied.filter((_, i) => i % 3 !== 0), 3)
   await shift(9 * DAY)
   await grade(studied.filter((_, i) => i % 4 === 1), 3)
+  await grade(studied.filter((_, i) => i % 7 === 2), 1)
   await shift(5 * DAY)
+  // a question card: one type of question with a few versions of it, linked to the concepts it needs
+  const qf = await node(null, 'سوال‌های زیست')
+  const child = (n: number, q: string, a: string, seen: number, difficulty: number) => ({
+    id: 'q' + n,
+    name: `نمونه ${n}`,
+    front: side(q),
+    back: side(a),
+    layout,
+    seen,
+    lastSeen: seen ? Date.now() - n * DAY * 1000 : null,
+    lastRating: seen ? (difficulty > 60 ? 2 : difficulty < 20 ? 4 : 3) : null,
+    difficulty,
+    ratings: [0, 0, seen, 0],
+  })
+  await http('/api/card', {
+    folderId: qf.id,
+    name: 'پیام عصبی از کجا به کجا می‌رود؟',
+    front: side(''),
+    back: side(''),
+    parent: {
+      createdAt: Date.now(),
+      cards: [
+        child(1, 'پیام از دندریت به کجا می‌رود؟', 'جسم یاخته، بعد آکسون', 2, 15),
+        child(2, 'نقش میلین در سرعت پیام؟', 'پرش پیام بین گره‌ها', 2, 70),
+        child(3, 'سیناپس شیمیایی چطور کار می‌کند؟', 'ناقل عصبی آزاد می‌شود', 1, 40),
+        child(4, 'چرا پیام یک‌طرفه است؟', 'ناقل فقط از پایانه آزاد می‌شود', 0, 0),
+      ],
+      links: all[3].slice(0, 4),
+    },
+  })
+  // manual intervals: the review shows the days box and the forecast for each card
+  await http('/api/settings', { theme: 'dark', fontScale: 1, newPerDay: 20, reviewsPerDay: 200, retention: 0.9, algorithm: 'manual' })
 }
 
 async function shot(page: Page, name: string) {
@@ -78,12 +111,12 @@ async function shot(page: Page, name: string) {
 
 async function main() {
   mkdirSync(OUT, { recursive: true })
-  const data = mkdtempSync(join(tmpdir(), 'ankio-shots-'))
+  const data = mkdtempSync(join(tmpdir(), 'yadavar-shots-'))
   const port = await freePort()
   API = `http://127.0.0.1:${port}`
-  const py = process.env.ANKIO_PY ?? join(SERVER, '.venv', 'Scripts', 'python.exe')
+  const py = process.env.YADAVAR_PY ?? join(SERVER, '.venv', 'Scripts', 'python.exe')
   const server: ChildProcess = spawn(py, ['-u', join(SERVER, 'server.py')], {
-    env: { ...process.env, ANKIO_DATA: data, ANKIO_PORT: String(port), ANKIO_TEST: '1' },
+    env: { ...process.env, YADAVAR_DATA: data, YADAVAR_PORT: String(port), YADAVAR_TEST: '1' },
     stdio: 'ignore',
   })
   try {
@@ -97,7 +130,7 @@ async function main() {
     }
     await http('/api/test/wipe', {})
     await seed()
-    process.env.ANKIO_API = API
+    process.env.YADAVAR_API = API
     const { createServer } = await import('vite')
     const vite = await createServer({ root: ROOT, configFile: join(ROOT, 'vite.config.ts'), server: { port: await freePort(), strictPort: true, host: '127.0.0.1' }, logLevel: 'error' })
     await vite.listen()
@@ -143,6 +176,22 @@ async function main() {
     await page.getByRole('button', { name: /اطلاعات/ }).first().click()
     await sleep(1200)
     await shot(page, 'folders')
+
+    // a question card: its versions, how hard each one is, and the concepts it is linked to
+    await page.locator('.item-card', { hasText: 'سوال‌های زیست' }).click()
+    await sleep(800)
+    await page.locator('.item-card').first().click()
+    await page.locator('[aria-label="کارت سوال"]').waitFor()
+    await sleep(1200)
+    await shot(page, 'question')
+    await page.locator('[aria-label="کارت سوال"] .done').click()
+    await sleep(600)
+
+    // how the user learns: the chart at the top of the status tab
+    await page.getByRole('button', { name: /وضعیت/ }).first().click()
+    await page.locator('.learn').waitFor()
+    await sleep(1500)
+    await shot(page, 'learning')
 
     await browser.close()
     await vite.close()

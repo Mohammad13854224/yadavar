@@ -39,12 +39,31 @@ type C = { id: string; folderId: string | null; name: string; state: string; due
 type W = { id: string; kind: 'text' | 'image' | 'audio'; mediaId: string; x: number; y: number; w: number; h: number; html?: string }
 /** a side showing `text` (so the test can tell which card is on screen) and the given widgets */
 const side = (text: string, widgets: W[] = []) => ({ html: text ? `<div dir="rtl">${text}</div>` : '', widgets })
+let childSeq = 0
+/** one child card of a parent card: full pages plus its own review statistics */
+const childCard = (text: string, o: { seen?: number; difficulty?: number; ago?: number; lastRating?: number } = {}) => {
+  const seen = o.seen ?? 0
+  return {
+    id: `child-${++childSeq}-${Date.now()}`,
+    name: text,
+    front: side(text),
+    back: side('پشت ' + text),
+    seen,
+    lastSeen: seen ? Date.now() - (o.ago ?? 1000) : null,
+    lastRating: seen ? (o.lastRating ?? 3) : null,
+    difficulty: seen ? (o.difficulty ?? 30) : 0,
+    ratings: [0, 0, seen, 0],
+  }
+}
 const api = {
   wipe: () => http('/api/test/wipe', {}),
   node: (parentId: string | null, name: string) => http<N>('/api/node', { parentId, name }),
   /** a new card; its front shows its name, its back «پشت name» */
   card: (folderId: string | null, name: string, front = side(name), back = side('پشت ' + name)) =>
     http<C>('/api/card', { folderId, name, front, back }),
+  /** a parent card holding full child cards (the app schedules it as one card, one question at a time) */
+  parentCard: (folderId: string | null, name: string, cards: unknown[], links: string[] = []) =>
+    http<C>('/api/card', { folderId, name, front: side(''), back: side(''), parent: { createdAt: Date.now(), cards, links } }),
   snap: () => http<{ nodes: N[]; cards: C[]; revlog: { cardId: string; at: number; rating: number; interval?: number }[]; dayStart: number }>('/api/snapshot'),
   limit: (id: string, limit: number | null) => http('/api/node/limit', { id, limit }),
   rename: (id: string, name: string) => http('/api/node/rename', { id, name }),
@@ -160,14 +179,13 @@ const doneBox = () => page.locator('[aria-label="مرور شده‌ی امروز
 const infoBox = () => page.locator('[role=dialog][aria-label="خطر فراموشی"]')
 const sess = () => page.locator('.session')
 const grade = (name: string) => sess().locator('.grade').filter({ has: page.locator('b', { hasText: new RegExp(`^${name}$`) }) })
-/** «تعیین فاصله دلخواه»: on by default; the older tests want Anki's own intervals, so `rate` turns it off */
-async function setManual(on: boolean) {
-  const btn = sess().locator('.mode')
-  if ((await btn.getAttribute('aria-pressed')) !== String(on)) await btn.click()
-  await until(`manual ${on ? 'on' : 'off'}`, async () => (await btn.getAttribute('aria-pressed')) === String(on))
+/**
+ * Manual intervals are the setting «الگوریتم مرور: دستی» (off unless a test sets it before opening the app); the older
+ * tests want Anki's own intervals: this only checks that the session shows them (no days box).
+ */
+async function manualOff() {
+  await until('Anki’s own intervals (no days box)', async () => (await sess().locator('.days input').count()) === 0)
 }
-const manualOn = () => setManual(true)
-const manualOff = () => setManual(false)
 const nextBtn = () => sess().locator('.next')
 const undoBtn = () => page.getByRole('button', { name: 'برگرداندن آخرین نمره' })
 const closeBtn = () => page.getByRole('button', { name: 'خروج از مرور' })
@@ -214,6 +232,15 @@ async function undo() {
   const before = (await finish().count()) ? null : (await sessFrac())[0]
   await undoBtn().click()
   await until('undone', async () => !(await finish().count()) && (before === null || (await sessFrac())[0] === before - 1))
+}
+/** one question of a parent card: the fraction stays on the parent until its last question */
+async function rateQuestion(name: 'دوباره' | 'سخت' | 'خوب' | 'آسان', next: string | null) {
+  await manualOff()
+  if (!(await grade(name).isEnabled())) await flip()
+  await grade(name).click()
+  await nextBtn().click()
+  if (next) await until('the next question of the same card', async () => (await shown()) === next)
+  else await until('the end', async () => (await finish().count()) > 0)
 }
 async function closeReview() {
   await closeBtn().click()
@@ -593,6 +620,7 @@ test('Q14', 'a card made in the info tab: its folder shows up in the reviews tab
   await page.getByRole('button', { name: /اطلاعات/ }).first().click()
   await page.locator('.item-card').filter({ hasText: 'الف' }).click()
   await page.locator('.actions .btn').filter({ has: page.locator('.short', { hasText: /^کارت$/ }) }).click()
+  await page.locator('[role=dialog][aria-label="نوع کارت"] .kind').first().click() // an empty folder asks the kind
   await page.locator('.rename-input').press('Enter')
   await page.getByRole('button', { name: /مرورها/ }).first().click()
   await until('tile', async () => JSON.stringify(await remNames()) === '["الف"]')
@@ -896,15 +924,21 @@ test('A7', 'the full-screen picture: drag moves it, a double tap shows it whole,
   await zoomBox().waitFor({ state: 'detached' })
   eq('review still there', await sess().count(), 1)
 })
-test('A8', 'a tap on a sound plays it and does not turn the card', async () => {
+test('A8', 'the app’s own sound player: play plays, a tap on the bar jumps, neither turns the card', async () => {
   await mediaCard('audio', 300, 80)
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
   const w = sess().locator('.face.front .w.audio')
-  await w.locator('audio').waitFor()
-  const b = (await w.boundingBox())!
-  await page.mouse.click(b.x + 4, b.y + 4) // the widget's own corner, not the player's controls
-  await until('playing', async () => !(await w.locator('audio').evaluate((a) => (a as HTMLAudioElement).paused)))
+  await w.locator('.player').waitFor()
+  eq('the handle is shown', await w.locator('.knob').count(), 1)
+  const audio = w.locator('audio')
+  await until('loaded', async () => (await audio.evaluate((a) => (a as HTMLAudioElement).duration)) > 0)
+  await w.locator('.pp').click()
+  await until('playing', async () => !(await audio.evaluate((a) => (a as HTMLAudioElement).paused)))
+  await w.locator('.pp').click()
+  const t = (await w.locator('.track').boundingBox())!
+  await page.mouse.click(t.x + t.width * 0.8, t.y + t.height / 2)
+  await until('jumped near the end', async () => (await audio.evaluate((a) => (a as HTMLAudioElement).currentTime / (a as HTMLAudioElement).duration)) > 0.6)
   eq('not turned', await sideTag().innerText(), 'روی کارت')
 })
 test('A9', 'a tap on a text box turns the card (decision 2)', async () => {
@@ -1119,27 +1153,22 @@ test('G11', 'the 900th review: closing the review switches FSRS on (message); th
   const at80 = await settledPct()
   ok(`lower goal, lower risk: ${at90} → ${at80}`, at80 < at90)
 })
-test('G12', 'manual interval (on by default): no intervals under the grades; the chosen days set the next review', async () => {
+test('G12', 'manual algorithm (a setting): a days box beside the grades, no intervals under them; the days set the next review', async () => {
   const c = await api.card(null, 'یک')
+  await api.settings({ algorithm: 'manual' })
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
-  eq('manual on by default', await sess().locator('.mode').getAttribute('aria-pressed'), 'true')
-  eq('a days input', await sess().locator('.days input').count(), 1)
-  // a card with no reviews yet: the chart still shows its start, plus a clean hint (no broken empty chart)
-  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
-  const emptyBox = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
-  await emptyBox.waitFor()
-  eq('only the start point', await emptyBox.locator('.dot').count(), 1)
-  eq('no segments yet', await emptyBox.locator('.seg').count(), 0)
-  ok('the empty hint', (await emptyBox.locator('.empty').innerText()).includes('هنوز مروری ثبت نشده'))
-  eq('back closes the chart', await back(), true)
-  await emptyBox.waitFor({ state: 'detached' })
+  eq('no toggle in the review any more', await sess().locator('.mode').count(), 0)
+  eq('a days box', await sess().locator('.days input').count(), 1)
+  eq('in the row of the grades', await sess().locator('.grades .days').count(), 1)
+  // a card with no reviews yet: the chart under it shows its start and the forecast (no broken empty chart)
+  const hist = sess().locator('.hist')
+  eq('the chart is shown under the card by default', await hist.count(), 1)
+  eq('only the start among the past points', await hist.locator('.dot:not(.future)').count(), 1)
+  eq('the review now and three after it, forecast', await hist.locator('.dot.future').count(), 4)
+  ok('the suggestion is a number of days', Number(await sess().locator('.days input').inputValue()) >= 1)
   await flip()
   eq('no intervals under the grades', await sess().locator('.grade small').count(), 0)
-  await manualOff()
-  eq('intervals return with Anki’s own mode', await sess().locator('.grade small').count(), 4)
-  await manualOn()
-  eq('hidden again', await sess().locator('.grade small').count(), 0)
   await grade('خوب').click()
   // an emptied box must ask for the days instead of silently scheduling the card for today (0 days)
   await sess().locator('.days input').fill('')
@@ -1157,7 +1186,7 @@ test('G12', 'manual interval (on by default): no intervals under the grades; the
   ok(`due in about a week: ${days.toFixed(2)}`, days > 6 && days < 8)
   eq('one review in the log', (await api.snap()).revlog.length, 1)
 })
-test('G13', 'the history chart: the card’s start, a point per review, the days between them and the difficulty axis', async () => {
+test('G13', 'the history chart under the card: the start, a point per review, the days between them, the difficulty axis, then the forecast', async () => {
   const c = await api.card(null, 'یک')
   // three reviews, days apart: the test clock moves the log (the card's own start stays where it was made)
   await http('/api/answer', { cardId: c.id, rating: 3, millis: 3000, days: 1 })
@@ -1167,45 +1196,41 @@ test('G13', 'the history chart: the card’s start, a point per review, the days
   await http('/api/answer', { cardId: c.id, rating: 4, millis: 3000, days: 0 })
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
-  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
-  const box = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
+  const box = sess().locator('.hist')
   await box.waitFor()
-  eq('card name', await box.locator('.title p').innerText(), 'یک')
-  eq('the start and a dot per review', await box.locator('.dot').count(), 4)
-  eq('a line between each two', await box.locator('.seg').count(), 3)
-  eq('the days between the points', await box.locator('.gap').allTextContents(), ['همان روز', '۳ روز', '۵ روز'])
+  eq('the start and a dot per review', await box.locator('.dot:not(.future)').count(), 4)
+  eq('a line between each two', await box.locator('.seg:not(.future)').count(), 3)
+  eq('the days between the points', (await box.locator('.gap').allTextContents()).slice(0, 3), ['همان روز', '۳ روز', '۵ روز'])
   eq('the difficulty axis', await box.locator('.y').allTextContents(), ['دوباره', 'سخت', 'خوب', 'آسان'])
-  eq('the time axis from the start', await box.locator('.xlab').allTextContents(), ['شروع', 'روز ۰', 'روز ۳', 'روز ۸'])
-  ok('the count', (await box.locator('.foot').innerText()).includes('۳ مرور ثبت شده'))
-  // the dialog opens on the newest reviews, never on the oldest ones
+  eq('the time axis from the start', (await box.locator('.xlab').allTextContents()).slice(0, 5), ['شروع', 'روز ۰', 'روز ۳', 'روز ۸', 'امروز'])
+  eq('the forecast: now and three more (dashed)', await box.locator('.dot.future').count(), 4)
+  ok('a guess for now', /حالا احتمالاً (دوباره|سخت|خوب|آسان)/.test(await box.locator('.head').innerText()))
+  // it opens at today, never at the card's first days
   ok(
-    'scrolled to the far right',
+    'scrolled to today',
     await box.locator('.chart-wrap').evaluate((e) => {
       const el = e as HTMLElement
-      return el.scrollLeft + el.clientWidth >= el.scrollWidth - 2
+      return el.scrollWidth <= el.clientWidth + 2 || el.scrollLeft > 0
     }),
   )
-  eq('back closes the chart only', await back(), true)
-  await box.waitFor({ state: 'detached' })
-  eq('the review is still open', await sess().count(), 1)
+  eq('the review is open', await sess().count(), 1)
 })
-test('G14', 'a long history: the chart opens at the newest reviews (scrolled to the far right)', async () => {
+test('G14', 'a long history: the chart opens at today (scrolled to the newest reviews)', async () => {
   const c = await api.card(null, 'یک')
-  // eight reviews: enough points that the chart is wider than the dialog on a phone
+  // eight reviews: enough points that the chart is wider than a phone
   for (let i = 0; i < 7; i++) await http('/api/answer', { cardId: c.id, rating: 3, millis: 1000, days: 1 })
   await http('/api/answer', { cardId: c.id, rating: 3, millis: 1000, days: 0 }) // due today, so it can be opened
   await open()
   await startReview('کارت‌های بیرون پوشه‌ها')
-  await sess().getByRole('button', { name: 'تاریخچه مرور این کارت' }).click()
-  const box = page.locator('[role=dialog][aria-label="تاریخچه مرور"]')
+  const box = sess().locator('.hist')
   await box.waitFor()
-  eq('the start and a dot per review', await box.locator('.dot').count(), 9)
+  eq('the start and a dot per review', await box.locator('.dot:not(.future)').count(), 9)
   const scroll = await box.locator('.chart-wrap').evaluate((e) => {
     const el = e as HTMLElement
     return { left: el.scrollLeft, max: el.scrollWidth - el.clientWidth }
   })
-  ok(`wider than the dialog: ${scroll.max}px hidden`, scroll.max > 100)
-  ok(`opened at the newest reviews: ${scroll.left} of ${scroll.max}`, scroll.left >= scroll.max - 2)
+  ok(`wider than the phone: ${scroll.max}px hidden`, scroll.max > 100)
+  ok(`opened near today: ${scroll.left} of ${scroll.max}`, scroll.left > scroll.max / 2)
 })
 
 // ---------- U: taking a grade back
@@ -1644,9 +1669,9 @@ test('X11', 'a sound playing on the front: it goes on after turning over (decisi
   await startReview('کارت‌های بیرون پوشه‌ها')
   if ((await shown()) === 'دو') await rate('خوب') // the sound card first
   const w = sess().locator('.face.front .w.audio')
-  await w.locator('audio').waitFor()
-  const b = (await w.boundingBox())!
-  await page.mouse.click(b.x + 4, b.y + 4)
+  await w.locator('.player').waitFor()
+  await until('loaded', async () => (await w.locator('audio').evaluate((a) => (a as HTMLAudioElement).duration)) > 0)
+  await w.locator('.pp').click()
   await until('playing', async () => !(await w.locator('audio').evaluate((a) => (a as HTMLAudioElement).paused)))
   await flip()
   await sleep(300)
@@ -1970,6 +1995,129 @@ test('M9', 'the same card again the same day from the brain: practice only, the 
   eq('card back', await shown(), 'گلابی')
   eq('the real review is still there', (await api.revlog()).length, logged)
   eq('the schedule still stayed', (await cardNamed('گلابی')).due, due)
+})
+
+test('P1', 'parent card: every unseen question once, in the same session, then the parent is scheduled once', async () => {
+  const p = await api.parentCard(null, 'مادر', [childCard('q1'), childCard('q2'), childCard('q3')])
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('first question', await shown(), 'q1')
+  eq('which question of how many', await sess().locator('.q-badge').innerText(), 'مادر\nسوال ۱ از ۳ · q1')
+  await rateQuestion('خوب', 'q2')
+  eq('the parent card is still on screen', await sessFrac(), [0, 1])
+  await rateQuestion('خوب', 'q3')
+  await rateQuestion('خوب', null)
+  await finish().waitFor()
+  eq('one Anki review for the parent card', (await api.revlog()).length, 1)
+  const meta = ((await api.snap()).cards.find((c) => c.id === p.id) as unknown as { parent: { cards: { seen: number; difficulty: number }[] } }).parent
+  eq('every question was asked once', meta.cards.map((c) => c.seen), [1, 1, 1])
+  eq('each question keeps its own difficulty', meta.cards.map((c) => c.difficulty), [33, 33, 33])
+})
+test('P2', 'parent card: once every question was seen, the hardest one is asked next', async () => {
+  const p = await api.parentCard(null, 'مادر', [
+    childCard('آسان', { seen: 1, difficulty: 10 }),
+    childCard('سخت', { seen: 1, difficulty: 85 }),
+    childCard('متوسط', { seen: 1, difficulty: 45 }),
+  ])
+  await api.grade([p.id], 3)
+  await api.shift(DAY)
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('the hardest question', await shown(), 'سخت')
+  eq('one question this time', await sessFrac(), [0, 1])
+  await rateQuestion('خوب', null)
+  await finish().waitFor()
+  const meta = ((await api.snap()).cards.find((c) => c.id === p.id) as unknown as { parent: { cards: { seen: number }[] } }).parent
+  eq('only the asked question changed', meta.cards.map((c) => c.seen), [1, 2, 1])
+})
+test('P3', 'undo takes back the last question, then the questions before it, then the earlier card', async () => {
+  const p = await api.parentCard(null, 'مادر', [childCard('q1'), childCard('q2')])
+  const [x] = await dueCards(null, ['عادی'])
+  // this card was already reviewed once to make it due today: undoing the session's answer goes back to that state
+  const xBefore = (await api.snap()).cards.find((c) => c.id === x)!
+  const xReviews = (await api.revlog()).filter((r) => String(r[1]) === x).length
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('the due card first', await shown(), 'عادی')
+  await rate('خوب')
+  await until('the first question', async () => (await shown()) === 'q1')
+  await rateQuestion('خوب', 'q2')
+  await rateQuestion('خوب', null)
+  await finish().waitFor()
+  eq('the parent was scheduled once', (await api.revlog()).filter((r) => String(r[1]) === p.id).length, 1)
+
+  // back from the end: the parent's last question again, its own answer undone
+  await undoBtn().click()
+  await until('the last question', async () => (await shown()) === 'q2')
+  eq('the parent is new again', (await api.snap()).cards.find((c) => c.id === p.id)!.state, 'new')
+  // one more: the question before the last one (this one never touched Anki)
+  await undoBtn().click()
+  await until('the first question again', async () => (await shown()) === 'q1')
+  // and the card that was graded before the parent
+  await undoBtn().click()
+  await until('the earlier card again', async () => (await shown()) === 'عادی')
+  eq('its answer is really gone', (await api.snap()).cards.find((c) => c.id === x)!.state, xBefore.state)
+  eq('...and its review log is back to what it was', (await api.revlog()).filter((r) => String(r[1]) === x).length, xReviews)
+  await until(
+    'every question unseen again',
+    async () =>
+      JSON.stringify(
+        ((await api.snap()).cards.find((c) => c.id === p.id) as unknown as { parent: { cards: { seen: number }[] } }).parent.cards.map((c) => c.seen),
+      ) === '[0,0]',
+  )
+})
+test('P9', 'question card: right after a hard question an easier one comes in between, then the hard one again', async () => {
+  const p = await api.parentCard(null, 'سوال', [
+    childCard('آسان', { seen: 2, difficulty: 10, ago: 3 * DAY * 1000 }),
+    childCard('سخت', { seen: 2, difficulty: 80, ago: 1000, lastRating: 2 }), // asked last, and it went badly
+    childCard('متوسط', { seen: 2, difficulty: 45, ago: 2 * DAY * 1000 }),
+  ])
+  await api.grade([p.id], 3)
+  await api.shift(DAY)
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('a breather: the easiest of the others', await shown(), 'آسان')
+  await rateQuestion('خوب', null)
+  await finish().waitFor()
+  await closeReview()
+  // the next time: the hard one again
+  await api.grade([p.id], 3)
+  await api.shift(DAY)
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  eq('then the hard one again', await shown(), 'سخت')
+})
+test('P10', 'question card links: «دوباره» brings every linked card back today, «خوب» takes a quarter of the days left off', async () => {
+  const [a, b] = await dueCards(null, ['مفهوم الف', 'مفهوم ب'])
+  // both concepts due in 12 days (manual interval, so the numbers are exact)
+  await http('/api/answer', { cardId: a, rating: 3, millis: 1000, days: 12 })
+  await http('/api/answer', { cardId: b, rating: 3, millis: 1000, days: 12 })
+  // «خوب» first: after «دوباره» the linked concept is due today and would come up next in this same session
+  const q1 = await api.parentCard(null, 'سوال یک', [childCard('q1')], [b])
+  const q2 = await api.parentCard(null, 'سوال دو', [childCard('q2')], [a])
+  await open()
+  await startReview('کارت‌های بیرون پوشه‌ها')
+  // days from the start of Anki's day (a review card is due at the start of its day)
+  const daysLeft = async (id: string) => {
+    const s = (await api.snap()) as unknown as { cards: C[]; dayStart: number }
+    return Math.round((s.cards.find((c) => c.id === id)!.due - s.dayStart) / (DAY * 1000))
+  }
+  eq('both concepts start 12 days away', [await daysLeft(a), await daysLeft(b)], [12, 12])
+  for (const [q, rating, id, want] of [
+    [q1, 'خوب', b, 9],
+    [q2, 'دوباره', a, 0],
+  ] as const) {
+    await until(`${q.name} on screen`, async () => (await sess().locator('.q-badge b').innerText()) === q.name)
+    await manualOff()
+    await flip()
+    await grade(rating).click()
+    await nextBtn().click()
+    await until('answered', async () => (await finish().count()) > 0 || (await sess().locator('.q-badge b').innerText().catch(() => '')) !== q.name)
+    eq(`${q.name}: the linked card is due in ${want} days`, await daysLeft(id), want)
+  }
+  // undo takes the pull back with the grade
+  await undoBtn().click()
+  await until('the linked card is back where it was', async () => (await daysLeft(a)) === 12)
 })
 
 // ------------------------------------------------------------------ run

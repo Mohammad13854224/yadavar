@@ -3,11 +3,13 @@
   import CardEditor from './components/CardEditor.svelte'
   import ConfirmDialog from './components/ConfirmDialog.svelte'
   import InfoTab from './components/InfoTab.svelte'
+  import ParentEditor from './components/ParentEditor.svelte'
   import ReviewSession from './components/ReviewSession.svelte'
   import ReviewsTab from './components/ReviewsTab.svelte'
   import SettingsTab from './components/SettingsTab.svelte'
   import Sidebar from './components/Sidebar.svelte'
   import StatusTab from './components/StatusTab.svelte'
+  import EmptyTab from './components/EmptyTab.svelte'
   import { app } from './lib/store.svelte'
   import type { TabId } from './lib/types'
 
@@ -106,6 +108,10 @@
           }} onconfirm={ask} />
       {:else if tab === 'status'}
         <StatusTab />
+      {:else if tab === 'deathday'}
+        <EmptyTab title="روز مرگ" />
+      {:else if tab === 'known'}
+        <EmptyTab title="بلدم" />
       {:else}
         <SettingsTab onconfirm={ask} />
       {/if}
@@ -114,7 +120,24 @@
 </div>
 
 {#if openCardId}
-  <CardEditor cardId={openCardId} onclose={() => (openCardId = null)} />
+  {#if app.card(openCardId)?.parent}
+    <ParentEditor
+      cardId={openCardId}
+      onclose={() => (openCardId = null)}
+      onconfirm={ask}
+      onlink={() => {
+        // the cards to link are picked in the info tab, starting in the question card's own folder
+        const c = app.card(openCardId)
+        openCardId = null
+        if (!c) return
+        path = c.folderId ? app.pathOf(c.folderId).map((n) => n.id) : []
+        tab = 'info'
+        app.startLinking(c.id)
+      }}
+    />
+  {:else}
+    <CardEditor cardId={openCardId} onclose={() => (openCardId = null)} />
+  {/if}
 {/if}
 
 {#if brain}

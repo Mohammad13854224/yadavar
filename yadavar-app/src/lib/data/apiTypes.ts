@@ -1,4 +1,4 @@
-import type { Card, CardLayout, CardSide, ReviewLogEntry, Settings, Snapshot, TreeNode } from '../types'
+import type { Card, CardLayout, CardSide, ParentCardMeta, ReviewLogEntry, Settings, Snapshot, TreeNode } from '../types'
 
 export type ServerSnapshot = Snapshot & { dayStart: number }
 
@@ -68,17 +68,28 @@ export interface Api {
   renameNode(id: string, name: string): Promise<{ ok: boolean; name?: string }>
   /** folders (with everything inside) and cards together = one undo step */
   deleteItems(nodes: string[], cards: string[]): Promise<unknown>
-  createCard(folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout): Promise<Card>
+  createCard(folderId: string | null, name: string, front: CardSide, back: CardSide, layout?: CardLayout, parent?: ParentCardMeta): Promise<Card>
   /** cards from a file: a new folder of their own (in parentId) with Anki's daily new-card limit; one undo step */
   importCards(parentId: string | null, name: string, cards: { name: string; front: CardSide; back: CardSide; layout?: CardLayout }[], newPerDay: number | null): Promise<TreeNode>
   /** a folder's own daily new-card limit (null = none) */
   setNewLimit(id: string, limit: number | null): Promise<unknown>
-  updateCard(id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }): Promise<Card>
+  updateCard(id: string, patch: { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout; parent?: ParentCardMeta }): Promise<Card>
   /**
    * `millis`: how long the card was on screen (Anki records it in the review log).
    * `days`: when given, the next review is moved to exactly this many days from today (manual interval).
+   * `parent`: a parent card's child statistics after this answer, stored together with the grade as one undo step.
    */
-  answer(cardId: string, rating: number, millis: number, days?: number | null): Promise<{ card: Card; revlog: ReviewLogEntry[]; practice?: boolean }>
+  answer(
+    cardId: string,
+    rating: number,
+    millis: number,
+    days?: number | null,
+    parent?: ParentCardMeta,
+    /** a question card's linked cards: each one is made due `days` from today (Anki's set due date: its interval becomes the real gap); same undo step */
+    pulls?: { id: string; days: number }[],
+  ): Promise<{ card: Card; revlog: ReviewLogEntry[]; practice?: boolean }>
+  /** review cards made due today (Anki's set due date without "!"); one undo step */
+  pullToToday(ids: string[]): Promise<unknown>
   undo(): Promise<{ ok?: boolean }>
   redo(): Promise<{ ok?: boolean }>
   /** Cut + paste into a folder (null = the top level): folders are renamed into it, cards change deck; both keep their schedule. */

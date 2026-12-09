@@ -1,10 +1,12 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { onBack } from '../lib/back'
-  import { DAY, dueLabel, fa, intervalLabel } from '../lib/format'
+  import { dueLabel, fa, intervalLabel } from '../lib/format'
+  import { brainOf, forecastCard } from '../lib/learning'
+  import { childCrop, childLines, childPaper, pickChild } from '../lib/parent'
   import { hasLines, sideCrop, sidePaper } from '../lib/sides'
   import { app } from '../lib/store.svelte'
-  import type { Card } from '../lib/types'
+  import type { Card, CardSide, ParentCardMeta } from '../lib/types'
   import Icon from './Icon.svelte'
   import SideView from './SideView.svelte'
   import ImageZoom from './ImageZoom.svelte'
@@ -30,7 +32,23 @@
   /** the first card could not be asked for (the server cannot be reached) */
   let failed = $state(false)
   let busy = false
-  let history = $state<{ cardId: string; rating: Rating; practice?: boolean }[]>([])
+  type Step = {
+    cardId: string
+    rating: Rating
+    practice?: boolean
+    /** a parent card question: which child card was asked */
+    childId?: string
+    /** the parent's child cards before this answer (undo puts them back) */
+    meta?: ParentCardMeta
+    /** this step also gave the parent card its Anki answer */
+    parentAnswered?: boolean
+  }
+  let history = $state<Step[]>([])
+  /** the child cards of the parent card on screen that are asked this time (first round: every unseen one) */
+  let queue = $state<string[]>([])
+  let qpos = $state(0)
+  /** parent cards whose child statistics changed here and are not in Anki yet (saved when the review closes) */
+  const dirtyParents = new Set<string>()
   /** the card was already reviewed today and is not due again: this answer is practice (the schedule stays) */
   let practice = $state(false)
   /** how many of the answers can still be taken back: Anki keeps its last 30 steps only */
@@ -43,23 +61,53 @@
   let seenBack = $state(false) // the back was seen at least once -> grade buttons appear
   let selected = $state<Rating | null>(null)
   let zoomUrl = $state<string | null>(null)
-  /** «تعیین فاصله دلخواه»: the day comes from the input, not from the grade. On by default. */
-  let manual = $state(true)
+  /** the algorithm «دستی» (settings): the user sets the days to the next review of every card */
+  const manual = $derived(app.settings.algorithm === 'manual')
   /** an emptied number input hands us null (or undefined/'' on some browsers), not 0 */
   let manualDays = $state<number | null>(1)
-  let showHistory = $state(false)
+  /** the user typed their own number: picking a grade no longer replaces it with the suggestion */
+  let typed = $state(false)
+  /** how this user learns (from all their reviews so far); read once when the review starts */
+  const brain = untrack(() => brainOf(app.revlog, app.settings.retention))
   let frontView = $state<SideView>()
   let backView = $state<SideView>()
   let shownAt = Date.now() // when the card on screen appeared (Anki records the time taken)
   let turn = $state(0) // bumped for every new card so the flip card is rebuilt (no flip-back animation)
 
   const card = $derived<Card | undefined>(app.card(currentId))
+  /** the child card asked right now (a parent card shows one of its children instead of its own empty pages) */
+  const child = $derived.by(() => {
+    const meta = card?.parent
+    if (!meta?.cards.length) return null
+    return meta.cards.find((c) => c.id === queue[qpos]) ?? pickChild(meta)
+  })
   const labels = $derived(delays.map(intervalLabel))
   /** the reviews of the card on screen, oldest first (the chart's points) */
   const cardHistory = $derived(currentId ? app.revlog.filter((r) => r.cardId === currentId) : [])
+  /** what the user's learning model expects for this card now, and the best intervals after it */
+  const forecast = $derived(card ? forecastCard(brain, cardHistory, Date.now(), selected ?? undefined) : null)
   // every side is shown exactly as big as it was made in the editor
-  const frontSize = $derived(card ? sidePaper(card, 'front') : { w: 560, h: 380 })
-  const backSize = $derived(card ? sidePaper(card, 'back') : { w: 560, h: 380 })
+  const frontSide = $derived<CardSide>(child?.front ?? card?.front ?? { html: '', widgets: [] })
+  const backSide = $derived<CardSide>(child?.back ?? card?.back ?? { html: '', widgets: [] })
+  const frontSize = $derived(child ? childPaper(child, 'front') : card ? sidePaper(card, 'front') : { w: 560, h: 380 })
+  const backSize = $derived(child ? childPaper(child, 'back') : card ? sidePaper(card, 'back') : { w: 560, h: 380 })
+  const frontCrop = $derived(child ? childCrop(child, 'front') : card ? sideCrop(card, 'front') : null)
+  const backCrop = $derived(child ? childCrop(child, 'back') : card ? sideCrop(card, 'back') : null)
+  const frontLines = $derived(child ? childLines(child) : card ? hasLines(card) : true)
+  const backLines = $derived(child ? childLines(child) : card ? hasLines(card) : true)
+  const hasQueue = $derived(!!child && queue.length > 1)
+  /** the days box: manual mode, on an ordinary card or a question card's last question this time (that one sets the date) */
+  const askDays = $derived(manual && (!child || qpos >= queue.length - 1))
+
+  /** What to ask when a parent card comes up: every unseen child once, then the hardest one. */
+  function parentPlan(c: Card | null | undefined): string[] {
+    const meta = c?.parent
+    if (!meta?.cards.length) return []
+    const unseen = meta.cards.filter((x) => x.seen === 0)
+    if (unseen.length) return unseen.map((x) => x.id)
+    const next = pickChild(meta)
+    return next ? [next.id] : []
+  }
 
   const total = $derived(answered + waiting.new + waiting.learning + waiting.review)
   const percent = $derived(total ? Math.round((answered / total) * 100) : 100)
@@ -70,9 +118,13 @@
       if (answered) {
         currentId = null
         waiting = { new: 0, learning: 0, review: 0 }
+        queue = []
+        qpos = 0
       } else {
         const r = await app.cardInfo(cardId!)
         currentId = r.card?.id ?? null
+        queue = parentPlan(r.card)
+        qpos = 0
         delays = r.delays ?? []
         practice = !!r.practice
         waiting = { new: 0, learning: 0, review: 1 }
@@ -83,6 +135,8 @@
     }
     const r = await app.nextCard(folderId)
     currentId = r.card?.id ?? null
+    queue = parentPlan(r.card)
+    qpos = 0
     delays = r.delays ?? []
     waiting = r.counts ?? { new: 0, learning: 0, review: 0 }
     loading = false
@@ -114,7 +168,10 @@
   }
 
   function select(r: Rating) {
-    if (seenBack) selected = r
+    if (!seenBack) return
+    selected = r
+    // the suggestion follows the grade (until the user types a number of their own)
+    if (manual && !typed && card) manualDays = forecastCard(brain, cardHistory, Date.now(), r).days
   }
 
   /** the days in the manual box; null = empty or not a valid number (nothing may be scheduled then) */
@@ -128,17 +185,43 @@
 
   async function nextCard() {
     const c = card
+    const ch = child
     if (!c || !selected || busy) return
+    const rating = selected
+    const lastQuestion = !ch || qpos >= queue.length - 1
     let days: number | null = null
-    if (manual) {
+    if (manual && lastQuestion) {
       const chosen = manualDaysValue()
       if (chosen === null) return app.toast('فاصله را به روز وارد کن')
       days = chosen
     }
+    // a child card's history is put back on undo
+    const before = c.parent ? ($state.snapshot(c.parent) as ParentCardMeta) : undefined
+    let after: ParentCardMeta | undefined
     busy = true
     try {
-      const r = await app.answerCard(c.id, selected, Date.now() - shownAt, days)
-      history.push({ cardId: c.id, rating: selected, practice: r.practice })
+      if (ch && c.parent) {
+        after = app.recordParentChildAnswer(c.id, ch.id, rating)
+        // not in Anki yet: the last question sends them with the grade (one undo step), closing the review saves them
+        dirtyParents.add(c.id)
+        if (!lastQuestion) {
+          // first round: the next unseen question of the same parent card, in this same session
+          history.push({ cardId: c.id, rating, childId: ch.id, meta: before, parentAnswered: false })
+          undoable = Math.min(UNDO_MAX, undoable + 1)
+          qpos++
+          resetCard()
+          return
+        }
+      }
+      const r = await app.answerCard(c.id, rating, Date.now() - shownAt, days, after)
+      // practice changed nothing in Anki, so the statistics are still only here
+      if (after && !r.practice) dirtyParents.delete(c.id)
+      history.push({
+        cardId: c.id,
+        rating,
+        practice: r.practice,
+        ...(ch ? { childId: ch.id, meta: before, parentAnswered: true } : {}),
+      })
       undoable = Math.min(UNDO_MAX, undoable + 1)
       answered++
       await load()
@@ -155,18 +238,37 @@
     if (!step) return
     busy = true
     try {
-      // practice changed nothing in Anki: nothing to take back there
-      const info = step.practice ? await app.cardInfo(step.cardId) : await app.undoAnswer(step.cardId)
+      let info: Awaited<ReturnType<typeof app.cardInfo>> | null = null
+      // a question before the last one changed nothing in Anki; the last one (or an ordinary card) did
+      if (step.practice) info = await app.cardInfo(step.cardId)
+      else if (step.parentAnswered || !step.childId) info = await app.undoAnswer(step.cardId)
+      // the child card's own history goes back to how it was before this answer (Anki's undo put back the note with
+      // the grade only for the last question; earlier ones never reached Anki)
+      if (step.meta) {
+        app.restoreParentMeta(step.cardId, step.meta)
+        dirtyParents.add(step.cardId)
+      }
       history.pop()
-      const counts = single ? { new: 0, learning: 0, review: 1 } : ((await app.nextCard(folderId)).counts ?? waiting)
-      // the count and the card change together (never the old card under the new count)
       undoable--
-      answered--
-      waiting = counts
-      currentId = step.cardId
-      delays = info.delays ?? []
-      if (single) practice = !!info.practice
-      resetCard()
+      if (app.card(step.cardId)?.parent) {
+        const parent = app.card(step.cardId)
+        currentId = step.cardId
+        queue = parentPlan(parent)
+        qpos = 0
+        if (info) delays = info.delays ?? delays
+        if (info) practice = !!info.practice
+        if (step.parentAnswered) answered--
+        resetCard()
+      } else {
+        const counts = single ? { new: 0, learning: 0, review: 1 } : ((await app.nextCard(folderId)).counts ?? waiting)
+        // the count and the card change together (never the old card under the new count)
+        answered--
+        waiting = counts
+        currentId = step.cardId
+        delays = info?.delays ?? []
+        if (single) practice = !!info?.practice
+        resetCard()
+      }
     } catch {
       app.toast('برگرداندن انجام نشد')
     } finally {
@@ -174,28 +276,28 @@
     }
   }
 
-  /** a sensible starting number for the manual input: Anki's own «خوب» interval, or one day */
+  /** the starting number for the manual input: the best interval for this card from the user's own learning model */
   function suggestedDays() {
-    const good = delays[2] ?? 0
-    if (good >= DAY) return Math.max(1, Math.round(good / DAY))
-    return 1
-  }
-
-  function toggleManual() {
-    manual = !manual
-    if (manual) manualDays = suggestedDays()
+    const c = app.card(currentId)
+    if (!c) return 1
+    return forecastCard(brain, app.revlog.filter((r) => r.cardId === c.id)).days
   }
 
   function resetCard() {
     flipped = false
     seenBack = false
     selected = null
+    typed = false
     if (manual) manualDays = suggestedDays()
     shownAt = Date.now()
     turn++
   }
 
   function close() {
+    // a parent reviewed only part way never sent its child statistics with a grade: save them now (the session's
+    // undo history ends here, so this cannot take the place of a grade that is still undoable)
+    for (const id of dirtyParents) app.saveParentMeta(id)
+    dirtyParents.clear()
     app.flush()
     if (history.length) app.checkFsrs() // new reviews: the count goes up, and at 900 FSRS switches on
     onclose()
@@ -205,7 +307,6 @@
   $effect(() =>
     onBack(() => {
       if (zoomUrl) zoomUrl = null
-      else if (showHistory) showHistory = false
       else close()
       return true
     }),
@@ -214,8 +315,12 @@
   function onKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return
     if (zoomUrl) return
-    if (showHistory) {
-      if (e.key === 'Escape') showHistory = false
+    // typing the days: digits are the number, not grades
+    if ((e.target as Element | null)?.closest?.('.days')) {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        nextCard()
+      }
       return
     }
     if (e.key === 'Escape') return close()
@@ -285,34 +390,12 @@
             <span style:width="{percent}%"></span>
           </div>
           <small>{fa(percent)}٪ انجام شد</small>
+          {#if hasQueue}<small class="qline">سوال {fa(qpos + 1)} از {fa(queue.length)} همین کارت</small>{/if}
         </section>
 
         <section class="block">
-          <button class="history" onclick={() => (showHistory = true)} aria-label="تاریخچه مرور این کارت">
-            <span class="h-ic"><Icon name="status" size={17} /></span>
-            <span class="h-txt"><b>تاریخچه مرور</b><small>نمودار سختی و فاصله‌های این کارت</small></span>
-            <Icon name="chevron" size={16} stroke={2.4} />
-          </button>
-
-          <div class="mode-row">
-            <h4>میزان سختی</h4>
-            <button class="mode" class:on={manual} aria-pressed={manual} onclick={toggleManual}>
-              <span class="switch"><i></i></span>
-              تعیین فاصله دلخواه
-            </button>
-          </div>
-
-          {#if manual}
-            <label class="days">
-              <span>فاصله تا مرور بعدی</span>
-              <span class="days-input">
-                <input type="number" min="0" max="36500" step="1" bind:value={manualDays} aria-label="فاصله تا مرور بعدی به روز" />
-                <b>روز</b>
-              </span>
-            </label>
-          {/if}
-
-          <div class="grades" class:locked={!seenBack}>
+          <h4>میزان سختی{askDays ? ' و فاصله تا مرور بعدی' : ''}</h4>
+          <div class="grades" class:locked={!seenBack} class:with-days={askDays}>
             {#each grades as g, i (g.rating)}
               <button
                 class="grade {g.cls}"
@@ -330,10 +413,25 @@
                 <kbd>{fa(g.rating)}</kbd>
               </button>
             {/each}
+            {#if askDays}
+              <label class="days" title="فاصله تا مرور بعدی (روز)">
+                <input
+                  type="number"
+                  min="0"
+                  max="36500"
+                  step="1"
+                  inputmode="numeric"
+                  bind:value={manualDays}
+                  oninput={() => (typed = true)}
+                  aria-label="فاصله تا مرور بعدی به روز"
+                />
+                <b>روز</b>
+              </label>
+            {/if}
           </div>
           {#if !seenBack}<p class="need">بعد از دیدن پشت کارت فعال می‌شود</p>{/if}
           {#if practice && !manual}<p class="practice">این کارت امروز مرور شده؛ این بار فقط تمرین است و زمان مرور بعدی‌اش عوض نمی‌شود.</p>{/if}
-          {#if practice && manual}<p class="practice">این کارت امروز مرور شده؛ با تعیین فاصله دلخواه، زمان مرور بعدی‌اش عوض می‌شود.</p>{/if}
+          {#if practice && manual}<p class="practice">این کارت امروز مرور شده؛ با فاصله‌ای که می‌نویسی، زمان مرور بعدی‌اش عوض می‌شود.</p>{/if}
         </section>
 
         <ul class="tips">
@@ -357,6 +455,17 @@
       <!-- left: the card, in the middle of the free space -->
       <section class="center">
         <div class="stack">
+          {#if child}
+            <div class="q-badge">
+              <b>{card.name}</b>
+              <span>سوال {fa(qpos + 1)}{queue.length > 1 ? ` از ${fa(queue.length)}` : ''}{child.name ? ` · ${child.name}` : ''}</span>
+            </div>
+          {:else if card.parent}
+            <div class="q-badge">
+              <b>{card.name}</b>
+              <span>این کارت سوال هنوز سوالی ندارد؛ از تب اطلاعات بازش کن و سوال اضافه کن</span>
+            </div>
+          {/if}
           {#key turn}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <div
@@ -367,14 +476,15 @@
               onclick={flip}
             >
               <!-- the dotted backdrop, the label and the button stay still; only the card turns over -->
-              <div class="face front" class:away={flipped}><SideView bind:this={frontView} bare side={card.front} size={frontSize} crop={sideCrop(card, 'front')} lines={hasLines(card)} onzoom={(u) => (zoomUrl = u)} /></div>
-              <div class="face back" class:away={!flipped}><SideView bind:this={backView} bare side={card.back} size={backSize} crop={sideCrop(card, 'back')} lines={hasLines(card)} onzoom={(u) => (zoomUrl = u)} /></div>
+              <div class="face front" class:away={flipped}><SideView bind:this={frontView} bare side={frontSide} size={frontSize} crop={frontCrop} lines={frontLines} onzoom={(u) => (zoomUrl = u)} /></div>
+              <div class="face back" class:away={!flipped}><SideView bind:this={backView} bare side={backSide} size={backSize} crop={backCrop} lines={backLines} onzoom={(u) => (zoomUrl = u)} /></div>
               <p class="side-tag">{flipped ? 'پشت کارت' : 'روی کارت'}</p>
               <div class="side-ctl" role="presentation" onclick={(e) => e.stopPropagation()} onpointerdown={(e) => e.stopPropagation()}>
                 <button onclick={() => (flipped ? backView : frontView)?.reset()} aria-label="نمایش کامل" title="نمایش کامل">⤢</button>
               </div>
             </div>
           {/key}
+          <ReviewHistory {card} entries={cardHistory} {forecast} chosen={selected} days={askDays ? manualDaysValue() : null} />
         </div>
       </section>
     </div>
@@ -398,10 +508,6 @@
     </div>
   {/if}
 </div>
-
-{#if showHistory && card}
-  <ReviewHistory {card} entries={cardHistory} onclose={() => (showHistory = false)} />
-{/if}
 
 <style>
   .session {
@@ -516,143 +622,45 @@
     font-weight: 700;
     color: var(--primary-text);
   }
-  .history {
-    font: inherit;
-    color: inherit;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    padding: 10px 12px;
-    border-radius: 14px;
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    cursor: pointer;
-    text-align: start;
-    transition: 0.2s;
-  }
-  .history:hover {
-    border-color: var(--primary);
-    background: var(--surface-3);
-  }
-  .h-ic {
-    width: 34px;
-    height: 34px;
-    border-radius: 11px;
-    background: color-mix(in srgb, var(--primary) 14%, var(--surface));
-    color: var(--primary-text);
-    display: grid;
-    place-items: center;
-    flex: none;
-  }
-  .h-txt {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .h-txt b {
-    font-size: 12.5px;
-    font-weight: 800;
-  }
-  .h-txt small {
-    font-size: 10.5px;
-    color: var(--muted);
-    font-weight: 500;
-  }
-  .mode-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .mode {
-    font: inherit;
-    color: var(--text-dim);
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    font-size: 11px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: 0.2s;
-  }
-  .mode.on {
-    color: var(--primary-text);
-    border-color: color-mix(in srgb, var(--primary) 45%, var(--line));
-    background: color-mix(in srgb, var(--primary) 10%, var(--surface-2));
-  }
-  .switch {
-    width: 26px;
-    height: 15px;
-    border-radius: 999px;
-    background: var(--surface-3);
-    border: 1px solid var(--line);
-    position: relative;
-    flex: none;
-    transition: 0.2s;
-  }
-  .switch i {
-    position: absolute;
-    top: 1px;
-    left: 1px;
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--muted);
-    transition: 0.2s;
-  }
-  .mode.on .switch {
-    background: var(--primary);
-    border-color: var(--primary);
-  }
-  .mode.on .switch i {
-    left: 12px;
-    background: #fff;
-  }
+  /* «روز»: the days to the next review, at the end of the grade row */
   .days {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 13px;
-    border: 1px dashed color-mix(in srgb, var(--primary) 35%, var(--line));
-    background: color-mix(in srgb, var(--primary) 5%, var(--surface));
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text-dim);
-  }
-  .days-input {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 5px;
+    border-radius: 12px;
+    border: 1.5px dashed color-mix(in srgb, var(--primary) 45%, var(--line));
+    background: color-mix(in srgb, var(--primary) 6%, var(--surface));
     color: var(--primary-text);
   }
-  .days-input input {
-    width: 64px;
-    padding: 6px 8px;
-    border-radius: 9px;
+  .days input {
+    width: 46px;
+    padding: 4px 2px;
+    border-radius: 8px;
     border: 1px solid var(--line-2);
     background: var(--surface);
     color: var(--text);
     font: inherit;
+    font-size: 14px;
     font-weight: 800;
     text-align: center;
+    -moz-appearance: textfield;
+    appearance: textfield;
   }
-  .days-input input:focus {
+  .days input::-webkit-outer-spin-button,
+  .days input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  .days input:focus {
     outline: none;
     border-color: var(--primary);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent);
   }
-  .days-input b {
-    font-size: 11px;
+  .days b {
+    font-size: 10px;
     font-weight: 700;
   }
   .count {
@@ -690,6 +698,14 @@
     color: var(--muted);
     font-weight: 500;
   }
+  .block small.qline {
+    display: block;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--line);
+    color: var(--primary-text);
+    font-weight: 700;
+  }
   .counters {
     gap: 11px;
     font-size: 12.5px;
@@ -721,6 +737,31 @@
     width: 100%;
     display: flex;
     flex-direction: column;
+    gap: 10px;
+  }
+  .q-badge {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 7px 12px;
+    border-radius: 12px;
+    background: var(--primary-soft);
+    border: 1px solid color-mix(in srgb, var(--primary) 32%, var(--line));
+    color: var(--primary-text);
+    font-size: 12px;
+    min-width: 0;
+  }
+  .q-badge b {
+    font-weight: 800;
+    white-space: nowrap;
+  }
+  .q-badge span {
+    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* the flipping card: the side that leaves swings edge-on, then the other one swings in (sizes may differ) */
@@ -826,16 +867,21 @@
     opacity: 0.65;
     font-weight: 600;
   }
+  /* compact: the four grades in one row (and the days box after them) */
   .grades {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .grades.with-days {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
   }
   .grade {
     border: 1.5px solid var(--line);
     background: var(--surface);
-    border-radius: 14px;
-    padding: 12px 6px 9px;
+    border-radius: 12px;
+    padding: 8px 2px 6px;
+    min-width: 0;
     cursor: pointer;
     display: flex;
     flex-direction: column;
@@ -855,12 +901,14 @@
     background: var(--tone);
   }
   .grade b {
-    font-size: calc(14px * var(--font-scale));
+    font-size: calc(12.5px * var(--font-scale));
+    white-space: nowrap;
     font-weight: 800;
     color: var(--tone);
   }
   .grade small {
-    font-size: 11px;
+    font-size: 10px;
+    white-space: nowrap;
     font-weight: 600;
     color: var(--text-dim);
   }
@@ -1065,27 +1113,8 @@
     .need {
       display: none;
     }
-    .history {
-      padding: 7px 10px;
-    }
-    .h-ic {
-      width: 28px;
-      height: 28px;
-      border-radius: 9px;
-    }
-    .h-txt small {
-      display: none;
-    }
-    .days {
-      padding: 6px 9px;
-    }
-    .grades {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-    }
     .grade {
-      padding: 10px 2px 8px;
-      border-radius: 14px;
+      padding: 7px 2px 5px;
     }
     .nextrow {
       display: flex;
@@ -1121,6 +1150,12 @@
       padding: 10px 12px 4px;
     }
     kbd {
+      display: none;
+    }
+  }
+  /* a phone turned sideways: the card needs all the height, the chart waits for the upright phone */
+  @media (max-height: 520px) {
+    .stack > :global(.hist) {
       display: none;
     }
   }

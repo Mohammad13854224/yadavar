@@ -4,12 +4,15 @@ import { localRepository } from './data/repository'
 import { DAY, fa as faNum, startOfDay } from './format'
 import { sideFor, type ImportRow } from './importCards'
 import { newCardLayout } from './sides'
+import { linkShare, newChildCard, newParentMeta, recordChildAnswer, unseenCount } from './parent'
 import {
   defaultSettings,
   emptySide,
   type Card,
   type CardLayout,
   type CardSide,
+  type ChildCard,
+  type ParentCardMeta,
   type ReviewLogEntry,
   type Settings,
   type Snapshot,
@@ -25,7 +28,7 @@ export interface DueInfo {
 
 const faInt = new Intl.NumberFormat('fa-IR')
 
-type CardPatch = { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout }
+type CardPatch = { name?: string; front?: CardSide; back?: CardSide; layout?: CardLayout; parent?: ParentCardMeta }
 
 /** Folders and cards picked together (selection, cut / copy / paste, delete). */
 export type Items = { nodes: string[]; cards: string[] }
@@ -49,6 +52,11 @@ class AppStore {
   working = $state('')
   /** state of the automatic FSRS switch-over (decided by the server from the review history) */
   fsrs = $state<FsrsStatus | null>(null)
+  /**
+   * «لینک»: a question card is being linked to the concepts (and other question cards) it needs; the info tab shows
+   * «تایید» / «انصراف» on top and a tap on a card picks it
+   */
+  linking = $state<{ cardId: string; picked: string[] } | null>(null)
   /** start of Anki's current day (ms); Anki's day rolls over at its own hour, not at midnight */
   dayStart = $state(startOfDay())
   /** when the cards were last read from Anki (ms): their `ready` flags are true as of then */
@@ -132,6 +140,7 @@ class AppStore {
     }
     this.ready = true
     this.checkFsrs()
+    await this.dailyPulls()
   }
 
   /** Lets the server decide (at most once a day) whether FSRS has proven better for this history. */
@@ -162,7 +171,9 @@ class AppStore {
       this.offline = null
     } catch (e) {
       this.offline = e instanceof Error ? e.message : 'خطا'
+      return
     }
+    await this.dailyPulls()
   }
 
   private apply(snap: { nodes: TreeNode[]; cards: Card[]; revlog: ReviewLogEntry[]; settings: Partial<Settings>; dayStart?: number }) {
@@ -210,7 +221,15 @@ class AppStore {
       const from = c.folderId ?? (c as { fileId?: string }).fileId ?? null // older data called it fileId
       const folderId = from ? ids.get(from) : null
       if (folderId === undefined) continue
-      const made = await api.createCard(folderId, c.name, await mapMedia(c.front), await mapMedia(c.back))
+      const parent = c.parent
+        ? {
+            ...c.parent,
+            cards: await Promise.all(
+              c.parent.cards.map(async (child) => ({ ...child, front: await mapMedia(child.front), back: await mapMedia(child.back) })),
+            ),
+          }
+        : undefined
+      const made = await api.createCard(folderId, c.name, await mapMedia(c.front), await mapMedia(c.back), c.layout, parent)
       if (c.layout) await api.updateCard(made.id, { layout: c.layout })
     }
     if (withMedia) await api.saveSettings({ ...defaultSettings(), ...snap.settings })
@@ -307,68 +326,6 @@ class AppStore {
   /** Stores a picture or sound in Anki's media folder; the returned name is what a widget refers to. */
   addMedia(blob: Blob): Promise<string> {
     return api.uploadMedia(blob)
-  }
-
-  /**
-   * One-time cleanup for recordings made by older versions (uncompressed WAV): each is compressed to Opus (the same
-   * sound, about a tenth of the size), the cards are pointed at the new file, and only the old files no card uses any
-   * more are deleted. Returns how many sounds and the sizes before / after (bytes); null when nothing was done.
-   */
-  async shrinkSounds(): Promise<{ count: number; before: number; after: number } | null> {
-    if (this.working) return null
-    const { canCompressSound, soundToOpus } = await import('./compress')
-    if (!(await canCompressSound())) {
-      this.toast('این دستگاه فشرده‌سازی صدا را پشتیبانی نمی‌کند')
-      return null
-    }
-    await this.flush()
-    try {
-      // the cards' pages: which card uses which WAV sound
-      const users = new Map<string, string[]>()
-      let k = 0
-      for (const c of [...this.cards]) {
-        this.working = `در حال پیدا کردن صداها… ${faNum(++k)} از ${faNum(this.cards.length)}`
-        const full = await this.ensureCard(c.id)
-        for (const w of [...(full?.front.widgets ?? []), ...(full?.back.widgets ?? [])])
-          if (w.kind === 'audio' && /\.wav$/i.test(w.mediaId)) users.set(w.mediaId, [...(users.get(w.mediaId) ?? []), c.id])
-      }
-      const renamed = new Map<string, string>()
-      let before = 0
-      let after = 0
-      let i = 0
-      for (const name of users.keys()) {
-        this.working = `در حال فشرده کردن صداها… ${faNum(++i)} از ${faNum(users.size)}`
-        const url = await this.mediaUrl(name)
-        if (!url) continue
-        const res = await fetch(url).catch(() => null)
-        if (!res?.ok) continue
-        const wav = await res.blob()
-        const opus = await soundToOpus(wav)
-        if (!opus || opus.size >= wav.size * 0.9) continue // (only when it really is smaller)
-        renamed.set(name, await this.addMedia(opus))
-        before += wav.size
-        after += opus.size
-      }
-      // the cards point at the new files (saved like any edit)
-      const touched = new Set([...renamed.keys()].flatMap((n) => users.get(n) ?? []))
-      for (const id of touched) {
-        const c = this.card(id)
-        if (!c) continue
-        for (const which of ['front', 'back'] as const) {
-          const side = c[which]
-          if (!side.widgets.some((w) => renamed.has(w.mediaId))) continue
-          this.setSide(id, which, { ...side, widgets: side.widgets.map((w) => (renamed.has(w.mediaId) ? { ...w, mediaId: renamed.get(w.mediaId)! } : w)) })
-        }
-      }
-      await this.flush()
-      if (renamed.size) await api.removeMedia([...renamed.keys()])
-      return { count: renamed.size, before, after }
-    } catch {
-      this.toast('فشرده کردن صداها کامل نشد؛ چیزی پاک نشد')
-      return null
-    } finally {
-      this.working = ''
-    }
   }
 
   /** pictures / sounds just added: shown from memory at once, before (and after) they are stored */
@@ -518,6 +475,290 @@ class AppStore {
     } catch {
       this.toast('ساخت کارت انجام نشد')
       return null
+    }
+  }
+
+  /** A folder (or the top level) with nothing in it: the only place a question card can be made. */
+  isEmptyPlace(folderId: string | null) {
+    return !this.children(folderId).length && !this.cardsOf(folderId).length
+  }
+
+  /**
+   * A question card («کارت سوال»): a container whose questions (each a full two-sided card) are asked one at a time.
+   * Its own pages stay empty; Anki schedules the question card. Only made in an empty folder.
+   */
+  async createParentCard(folderId: string | null): Promise<Card | null> {
+    if (!this.isEmptyPlace(folderId)) {
+      this.toast('کارت سوال فقط داخل پوشه‌ی خالی ساخته می‌شود')
+      return null
+    }
+    try {
+      const card = await this.serial(async () => {
+        const name = this.uniqueName('کارت سوال جدید', this.cardsOf(folderId).map((x) => x.name))
+        const c = await api.createCard(folderId, name, emptySide(), emptySide(), undefined, newParentMeta())
+        this.cards = [...this.cards, c]
+        return c
+      })
+      this.recorded()
+      return card
+    } catch {
+      this.toast('ساخت کارت سوال انجام نشد')
+      return null
+    }
+  }
+
+  /** A child card seen as a card, so the normal card editor can edit it. */
+  parentChild(parentId: string, childId: string): Card | undefined {
+    const p = this.card(parentId)
+    const child = p?.parent?.cards.find((c) => c.id === childId)
+    if (!p || !child) return undefined
+    return {
+      id: child.id,
+      folderId: p.folderId,
+      name: child.name,
+      front: child.front,
+      back: child.back,
+      state: p.state,
+      ready: p.ready,
+      due: p.due,
+      interval: p.interval,
+      reps: 0,
+      lapses: 0,
+      createdAt: p.createdAt,
+      layout: child.layout,
+    }
+  }
+
+  /** Changes a parent card's contents in the app only (the review keeps them in memory until the card is graded). */
+  private setParentLocal(parentId: string, meta: ParentCardMeta): ParentCardMeta | undefined {
+    const p = this.card(parentId)
+    if (!p?.parent) return undefined
+    this.cards = this.cards.map((c) => (c.id === parentId ? { ...c, parent: meta } : c))
+    return meta
+  }
+
+  /** Replaces a parent card's contents in the editor and saves them with the card (one change in Anki's undo stack). */
+  private setParent(parentId: string, meta: ParentCardMeta) {
+    const saved = this.setParentLocal(parentId, meta)
+    if (saved) this.queue(parentId, { parent: $state.snapshot(saved) as ParentCardMeta })
+  }
+
+  /** Saves what the review changed in memory (used when a review is closed before the parent card was graded). */
+  saveParentMeta(parentId: string) {
+    const meta = this.card(parentId)?.parent
+    if (meta) this.queue(parentId, { parent: $state.snapshot(meta) as ParentCardMeta })
+  }
+
+  /** «افزودن سوال» in a parent card: a new empty child card. */
+  addParentChild(parentId: string): ChildCard | null {
+    const p = this.card(parentId)
+    if (!p?.parent) return null
+    const names = p.parent.cards.map((c) => c.name)
+    const child = newChildCard(this.uniqueName('سوال جدید', names), newCardLayout(this.settings))
+    this.setParent(parentId, { ...p.parent, cards: [...p.parent.cards, child] })
+    return child
+  }
+
+  removeParentChild(parentId: string, childId: string) {
+    const p = this.card(parentId)
+    if (!p?.parent) return
+    this.setParent(parentId, { ...p.parent, cards: p.parent.cards.filter((c) => c.id !== childId) })
+  }
+
+  renameParentChild(parentId: string, childId: string, name: string) {
+    const p = this.card(parentId)
+    const trimmed = name.trim()
+    if (!p?.parent || !trimmed) return
+    if (p.parent.cards.some((c) => c.id !== childId && c.name === trimmed)) return this.toast('این نام قبلاً در همین کارت استفاده شده')
+    this.setParent(parentId, { ...p.parent, cards: p.parent.cards.map((c) => (c.id === childId ? { ...c, name: trimmed } : c)) })
+  }
+
+  setParentChildSide(parentId: string, childId: string, which: 'front' | 'back', side: CardSide) {
+    const p = this.card(parentId)
+    if (!p?.parent) return
+    this.setParent(parentId, {
+      ...p.parent,
+      cards: p.parent.cards.map((c) => (c.id === childId ? { ...c, [which]: side } : c)),
+    })
+  }
+
+  setParentChildLayout(parentId: string, childId: string, layout: CardLayout) {
+    const p = this.card(parentId)
+    if (!p?.parent) return
+    this.setParent(parentId, { ...p.parent, cards: p.parent.cards.map((c) => (c.id === childId ? { ...c, layout } : c)) })
+  }
+
+  /**
+   * One answer on one child card: its own difficulty and history grow; the parent's Anki schedule is untouched.
+   * The change stays in memory until the parent itself is graded (it is saved with that answer, as one undo step)
+   * or the review is closed: writing it to Anki earlier would clear the undo stack and take back the wrong grade.
+   * Returns the new child cards, ready to send with the parent's answer.
+   */
+  recordParentChildAnswer(parentId: string, childId: string, rating: 1 | 2 | 3 | 4): ParentCardMeta | undefined {
+    const p = this.card(parentId)
+    if (!p?.parent) return undefined
+    return this.setParentLocal(parentId, recordChildAnswer(p.parent, childId, rating))
+  }
+
+  /** Puts a parent's child cards back (undo of an answer); stays in memory like `recordParentChildAnswer`. */
+  restoreParentMeta(parentId: string, meta: ParentCardMeta) {
+    this.setParentLocal(parentId, meta)
+  }
+
+  /** The cards a question card needs (concepts and other question cards), saved at once. */
+  setLinks(cardId: string, links: string[]) {
+    const p = this.card(cardId)
+    if (!p?.parent) return
+    this.setParent(cardId, { ...p.parent, links: [...new Set(links)].filter((id) => id !== cardId) })
+    this.flush()
+  }
+
+  startLinking(cardId: string) {
+    const c = this.card(cardId)
+    if (!c?.parent) return
+    this.linking = { cardId, picked: this.linksOf(cardId).map((x) => x.id) }
+  }
+  togglePick(id: string) {
+    const l = this.linking
+    if (!l || id === l.cardId) return
+    this.linking = { ...l, picked: l.picked.includes(id) ? l.picked.filter((x) => x !== id) : [...l.picked, id] }
+  }
+  finishLinking(save: boolean) {
+    const l = this.linking
+    this.linking = null
+    if (!l || !save) return
+    this.setLinks(l.cardId, l.picked)
+    this.toast(l.picked.length ? `${faNum(l.picked.length)} کارت به این سوال لینک شد` : 'لینک‌های این سوال برداشته شد')
+  }
+
+  /** a question card's links that still exist */
+  linksOf(cardId: string): Card[] {
+    return (this.card(cardId)?.parent?.links ?? []).map((id) => this.card(id)).filter((c): c is Card => !!c)
+  }
+
+  /**
+   * After a question card's grade: when its linked cards are next due. «آسان» leaves them, «خوب» takes a quarter of
+   * the days left off, «سخت» more than half, «دوباره» brings them all back today. Only review cards that are not due
+   * yet move (never later than they were).
+   */
+  linkPulls(cardId: string, rating: 1 | 2 | 3 | 4): { id: string; days: number }[] {
+    const share = linkShare(rating)
+    if (share === null) return []
+    const out: { id: string; days: number }[] = []
+    for (const c of this.linksOf(cardId)) {
+      if (c.id === cardId || c.state !== 'review' || c.parked) continue
+      const left = Math.round((c.due - this.dayStart) / DAY)
+      if (left <= 0) continue
+      const days = Math.min(left - 1, Math.floor(left * share))
+      out.push({ id: c.id, days: Math.max(0, days) })
+    }
+    return out
+  }
+
+  // ---------- the algorithm, and cards brought to today ----------
+
+  /**
+   * «دستی»: every card's next interval is set by hand. `recheck`: the cards the algorithm scheduled before come back
+   * (at most 20 a day on top of the day's own reviews) until each was reviewed by hand once.
+   */
+  async setAlgorithm(mode: 'anki' | 'manual', recheck = false) {
+    this.settings.algorithm = mode
+    this.settings.recheck = mode === 'manual' && recheck ? { since: Date.now(), perDay: 20, pulled: [] } : null
+    this.saveSettings()
+    await this.flush()
+    await this.dailyPulls()
+  }
+
+  /** the old cards still waiting to be reviewed by hand once (after switching to manual with re-review) */
+  get recheckLeft(): number {
+    const re = this.settings.recheck
+    if (this.settings.algorithm !== 'manual' || !re) return 0
+    const last = this.lastReviewAt()
+    return this.cards.filter((c) => c.state === 'review' && (last.get(c.id) ?? 0) < re.since).length
+  }
+
+  private lastReviewAt(): Map<string, number> {
+    const m = new Map<string, number>()
+    for (const r of this.revlog) if (r.at > (m.get(r.cardId) ?? 0)) m.set(r.cardId, r.at)
+    return m
+  }
+
+  private pulling = false
+  /**
+   * Run when the cards are read (start, a new day): brings cards to today that the day needs on top of Anki's own
+   *  - re-review after switching to manual: up to 20 old cards a day (counting those brought earlier and still waiting);
+   *  - question cards: when today's questions (done + waiting) are fewer than the daily minimum, more question cards
+   *    come (the ones with the hardest questions first).
+   * Anki's "set due date" moves them to today and keeps their interval.
+   */
+  async dailyPulls() {
+    if (this.pulling || this.offline) return
+    this.pulling = true
+    try {
+      const ids = new Set<string>()
+      const day = this.dayStart
+      let settingsChanged = false
+
+      const re = this.settings.recheck
+      if (this.settings.algorithm === 'manual' && re) {
+        const last = this.lastReviewAt()
+        const old = (c: Card) => c.state === 'review' && (last.get(c.id) ?? 0) < re.since
+        // forget the ones reviewed since (or gone); today's stay, they count towards today's 20
+        const kept = re.pulled.filter((p) => p.day === day || (this.card(p.id) && old(this.card(p.id)!)))
+        const pulled = new Set(kept.map((p) => p.id))
+        const today = kept.filter((p) => p.day === day).length
+        const waiting = kept.filter((p) => p.day !== day && this.card(p.id)?.ready).length
+        const room = Math.max(0, re.perDay - today - waiting)
+        const waitingOld = this.cards.filter(old)
+        if (!waitingOld.length) {
+          this.settings.recheck = null
+          settingsChanged = true
+          this.toast('همه‌ی کارت‌های قبلی یک بار به‌صورت دستی مرور شدند')
+        } else {
+          const candidates = waitingOld
+            .filter((c) => !c.ready && !c.parked && !pulled.has(c.id))
+            // the ones the algorithm sent furthest away first
+            .sort((a, b) => b.interval - a.interval || (last.get(a.id) ?? 0) - (last.get(b.id) ?? 0))
+            .slice(0, room)
+          for (const c of candidates) ids.add(c.id)
+          const next = [...kept, ...candidates.map((c) => ({ id: c.id, day }))]
+          if (JSON.stringify(next) !== JSON.stringify(re.pulled)) {
+            this.settings.recheck = { ...re, pulled: next }
+            settingsChanged = true
+          }
+        }
+      }
+
+      const min = this.settings.minQuestions ?? 5
+      const questions = this.cards.filter((c) => c.parent?.cards.length)
+      if (min > 0 && questions.length) {
+        const done = questions.reduce((a, c) => a + c.parent!.cards.filter((x) => (x.lastSeen ?? 0) >= day).length, 0)
+        const waiting = questions.filter((c) => c.ready).reduce((a, c) => a + Math.max(1, unseenCount(c.parent)), 0)
+        const need = min - done - waiting
+        if (need > 0) {
+          const answered = new Set(this.revlog.filter((r) => r.at >= day).map((r) => r.cardId))
+          const hardest = (c: Card) => Math.max(0, ...c.parent!.cards.map((x) => x.difficulty))
+          const more = questions
+            .filter((c) => !c.ready && !c.parked && c.state === 'review' && !answered.has(c.id) && !ids.has(c.id))
+            .sort((a, b) => hardest(b) - hardest(a) || a.due - b.due)
+            .slice(0, need)
+          for (const c of more) ids.add(c.id)
+        }
+      }
+
+      if (settingsChanged) {
+        this.saveSettings()
+        await this.flush()
+      }
+      if (ids.size) {
+        await this.serial(() => api.pullToToday([...ids]))
+        this.resetHistory()
+        this.apply(await this.serial(() => api.snapshot()))
+      }
+    } catch {
+      /* tried again with the next refresh */
+    } finally {
+      this.pulling = false
     }
   }
 
@@ -694,13 +935,17 @@ class AppStore {
   /**
    * Give Anki the grade (1 again, 2 hard, 3 good, 4 easy); it schedules the card.
    * `days` (manual interval): after grading, the next review is moved to exactly this many days from today.
+   * `parent`: a parent card's child statistics, saved in the same undo step as the grade.
    */
-  async answerCard(cardId: string, rating: 1 | 2 | 3 | 4, millis = 0, days?: number | null) {
+  async answerCard(cardId: string, rating: 1 | 2 | 3 | 4, millis = 0, days?: number | null, parent?: ParentCardMeta) {
     await this.flush()
+    // a question card: its linked cards come sooner when it went badly (same undo step as the grade)
+    const pulls = this.card(cardId)?.parent ? this.linkPulls(cardId, rating) : []
     // in line with the tree actions (a paste still running): Anki's undo stack keeps them in the order they were done
-    const r = await this.serial(() => api.answer(cardId, rating, millis, days))
+    const r = await this.serial(() => api.answer(cardId, rating, millis, days, parent, pulls))
     this.put(r.card)
     if (r.practice) return { card: r.card, practice: true } // nothing changed in Anki
+    for (const p of pulls) await this.cardInfo(p.id).catch(() => undefined)
     this.revlog = [...this.revlog, ...r.revlog]
     this.resetHistory()
     return { card: r.card, practice: false }
@@ -713,6 +958,8 @@ class AppStore {
     this.resetHistory()
     const last = this.revlog[this.revlog.length - 1]
     if (last?.cardId === cardId) this.revlog = this.revlog.slice(0, -1)
+    // a question card's linked cards went back to their dates too
+    for (const c of this.linksOf(cardId)) await this.cardInfo(c.id).catch(() => undefined)
     return this.cardInfo(cardId)
   }
 

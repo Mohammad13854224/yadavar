@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AnkiEngine, recallNow } from '../src/lib/engine/ankiEngine'
+import { newChildCard, pickChild, recordChildAnswer } from '../src/lib/parent'
 import { decodeBackendError, type Transport } from '../src/lib/engine/rpc'
 
 const py = process.env.YADAVAR_PY ?? join('..', 'yadavar-server', '.venv', 'Scripts', 'python.exe')
@@ -319,6 +320,64 @@ async function main() {
   await e.saveSettings({ theme: 'light', fontScale: 1.2, retention: 0.85 } as never)
   const dr = (await (e as never as { deckOptions(): Promise<{ cfg: { config: { desiredRetention: number } } }> }).deckOptions()).cfg.config.desiredRetention
   check('a new goal reaches Anki\'s deck options', Math.abs(dr - 0.85) < 1e-4, dr)
+
+  // ---- parent cards: one Anki schedule, many child cards asked one at a time
+  const parNode = await e.createNode(null, 'مادرها')
+  const q1 = newChildCard('q1')
+  q1.front.widgets = [{ id: 'pw', kind: 'image', mediaId: 'parent.png', x: 0, y: 0, w: 10, h: 10 }]
+  const q2 = newChildCard('q2')
+  const pmeta = { createdAt: Date.now(), cards: [q1, q2] }
+  const pc = await e.createCard(parNode.id, 'کارت مادر', sd, sd, undefined, pmeta)
+  const pfull = await e.cardFull(pc.id)
+  check('parent card keeps its child cards', pfull.parent?.cards.length === 2 && pfull.parent.cards[0].front.widgets[0].mediaId === 'parent.png', pfull.parent)
+  const plist = (await e.snapshot()).cards.find((c) => c.id === pc.id)
+  check('the card list carries the parent\'s questions (progress on the tile)', plist?.parent?.cards.length === 2 && plist.light === true, plist)
+  const pflds = (await e.rpc.json('runDbCommand', { kind: 'query', sql: 'select flds from notes where id = ?', args: [Number(pc.createdAt)], first_row_only: false })) as string[][]
+  check('a child picture is referenced for Anki\'s Check Media too', pflds[0][0].includes("<img src='parent.png'>"), pflds[0][0])
+  const seen1 = { ...q1, seen: 1, difficulty: 10, lastSeen: 1, lastRating: 3 as const, ratings: [0, 0, 1, 0] as [number, number, number, number] }
+  const pcardAgain = await e.updateCard(pc.id, { parent: { createdAt: pmeta.createdAt, cards: [seen1, q2] } })
+  check('a child\'s own statistics are saved with the parent', pcardAgain.parent?.cards[0].seen === 1 && pcardAgain.parent.cards[0].difficulty === 10, pcardAgain.parent)
+  // a parent's child statistics travel with its grade as ONE undo step, so undo takes both back (and an earlier grade stays undoable)
+  const undoNode = await e.createNode(null, 'برگرداندن')
+  const undoCard = await e.createCard(undoNode.id, 'قبل', sd, sd)
+  const undoParent = await e.createCard(undoNode.id, 'مادر برگرداندن', sd, sd, undefined, { createdAt: 2, cards: [newChildCard('u1')] })
+  await e.answer(undoCard.id, 3, 1000)
+  const asked1 = { ...newChildCard('u1'), seen: 1, difficulty: 33, lastSeen: 1, lastRating: 3 as const, ratings: [0, 0, 1, 0] as [number, number, number, number] }
+  await e.answer(undoParent.id, 3, 1000, undefined, { createdAt: 2, cards: [asked1] })
+  await e.undo()
+  const parentUndone = await e.cardFull(undoParent.id)
+  check('undoing a parent grade takes its child statistics back too', parentUndone.state === 'new' && parentUndone.parent?.cards[0].seen === 0, parentUndone)
+  await e.undo()
+  check('...and the grade before it is still undoable', (await e.cardFull(undoCard.id)).state === 'new')
+  let pick = { createdAt: 1, cards: [seen1, q2] }
+  check('an unseen child comes before a seen one', pickChild(pick)?.id === q2.id)
+  pick = recordChildAnswer(pick, q2.id, 3)
+  check('after every child was seen, not the one just asked: the hardest other', pickChild(pick)?.id === q1.id && pick.cards[0].seen === 1 && pick.cards[1].seen === 1, pick)
+  const hardest = recordChildAnswer(pick, q1.id, 1)
+  check('right after "again": an easier one in between', pickChild(hardest)?.id === q2.id && hardest.cards[0].difficulty > hardest.cards[1].difficulty, hardest)
+  const breather = recordChildAnswer(hardest, q2.id, 4)
+  check('...then the hard one again', pickChild(breather)?.id === q1.id, breather)
+
+  // ---- a question card's linked cards come sooner with its grade (same undo step); cards brought to today
+  const linkNode = await e.createNode(null, 'لینک')
+  const la = await e.createCard(linkNode.id, 'مفهوم الف', sd, sd)
+  const lb = await e.createCard(linkNode.id, 'مفهوم ب', sd, sd)
+  await e.answer(la.id, 3, 1000, 10)
+  await e.answer(lb.id, 3, 1000, 10)
+  const dueDays = async (id: string) => {
+    const snapNow = await e.snapshot()
+    return Math.round((snapNow.cards.find((c) => c.id === id)!.due - snapNow.dayStart) / 86_400_000)
+  }
+  check('both linked cards start 10 days away', (await dueDays(la.id)) === 10 && (await dueDays(lb.id)) === 10)
+  const lq = await e.createCard(linkNode.id, 'سوال', sd, sd, undefined, { createdAt: 3, cards: [newChildCard('l1')], links: [la.id] })
+  await e.answer(lq.id, 1, 1000, undefined, undefined, [{ id: la.id, days: 0 }])
+  check('«دوباره» on the question: the linked card is due today', (await dueDays(la.id)) === 0)
+  const laAfter = await e.cardFull(la.id)
+  check('...still a review card (Anki made its interval the real gap: 0 days)', laAfter.state === 'review' && laAfter.interval === 0, { interval: laAfter.interval, state: laAfter.state })
+  await e.undo()
+  check('undo takes the pull back with the grade', (await dueDays(la.id)) === 10 && (await e.cardFull(lq.id)).state === 'new')
+  await e.pullToToday([lb.id, lq.id])
+  check('pull to today: a review card is due today, a new card is left alone', (await dueDays(lb.id)) === 0 && (await e.cardFull(lq.id)).state === 'new')
   void base
 }
 

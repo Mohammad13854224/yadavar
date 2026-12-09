@@ -12,11 +12,14 @@
   import Icon from './Icon.svelte'
   import NoteSide from './NoteSide.svelte'
 
-  type Props = { cardId: string; onclose: () => void }
-  let { cardId, onclose }: Props = $props()
+  type Props = { cardId: string; onclose: () => void; /** a child card of this parent card (cardId is then the parent's id) */ parentId?: string; childId?: string }
+  let { cardId, onclose, parentId, childId }: Props = $props()
 
-  const card = $derived(app.card(cardId))
+  /** the card being edited: an ordinary card, or one child card inside a parent card */
+  const target = () => (parentId && childId ? app.parentChild(parentId, childId) : app.card(cardId))
+  const card = $derived(target())
   const folder = $derived(app.node(card?.folderId))
+  const parentName = $derived(parentId ? app.card(parentId)?.name : undefined)
 
   let shown = $state<'front' | 'back'>('front')
   let recording = $state(false)
@@ -49,8 +52,8 @@
   }
   const savedCrop = (which: 'front' | 'back') => card?.layout?.crops?.[which] ?? null
   // a fixed card and a page without lines stay so for good (they were chosen when the card was made)
-  const fixed = untrack(() => app.card(cardId)?.layout?.fixed ?? null)
-  const lines = untrack(() => app.card(cardId)?.layout?.lines !== false)
+  const fixed = untrack(() => target()?.layout?.fixed ?? null)
+  const lines = untrack(() => target()?.layout?.lines !== false)
   let layout = $state<CardLayout & { crops: NonNullable<CardLayout['crops']> }>({
     v: 2,
     stageW: 0,
@@ -63,7 +66,7 @@
 
   /** the card as it was when the editor opened: Cancel puts it back */
   const original = untrack(() => {
-    const c = app.card(cardId)
+    const c = target()
     return c
       ? {
           front: $state.snapshot(c.front) as CardSide,
@@ -75,14 +78,24 @@
   let sidesChanged = false
   let layoutChanged = false
 
+  function setLayoutOnCard(layout: CardLayout) {
+    if (parentId && childId) app.setParentChildLayout(parentId, childId, layout)
+    else app.setLayout(cardId, layout)
+  }
+
+  function setSideOnCard(which: 'front' | 'back', side: CardSide) {
+    if (parentId && childId) app.setParentChildSide(parentId, childId, which, side)
+    else app.setSide(cardId, which, side)
+  }
+
   function saveLayout() {
     layoutChanged = true
-    app.setLayout(cardId, $state.snapshot(layout) as CardLayout)
+    setLayoutOnCard($state.snapshot(layout) as CardLayout)
   }
 
   function save(which: 'front' | 'back', s: CardSide) {
     sidesChanged = true
-    app.setSide(cardId, which, s)
+    setSideOnCard(which, s)
   }
 
   function flip() {
@@ -110,12 +123,11 @@
     void backRef?.stopRecording(false)
     if (original) {
       if (sidesChanged) {
-        app.setSide(cardId, 'front', original.front)
-        app.setSide(cardId, 'back', original.back)
+        setSideOnCard('front', original.front)
+        setSideOnCard('back', original.back)
       }
       if (layoutChanged)
-        app.setLayout(
-          cardId,
+        setLayoutOnCard(
           original.layout ?? {
             v: 2,
             stageW: 0,
@@ -156,7 +168,7 @@
       <aside class="panel">
         <div class="who">
           <h3>{card.name}</h3>
-          <p>پوشه: <b>{folder?.name ?? 'خانه'}</b></p>
+          <p>پوشه: <b>{folder?.name ?? 'خانه'}</b>{#if parentName} · کارت مادر: <b>{parentName}</b>{/if}</p>
         </div>
 
         <div class="group">

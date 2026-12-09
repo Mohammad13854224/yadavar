@@ -3,6 +3,7 @@
   import { fa } from '../lib/format'
   import { app } from '../lib/store.svelte'
   import type { ThemeChoice } from '../lib/types'
+  import ConfirmDialog from './ConfirmDialog.svelte'
   import Icon from './Icon.svelte'
 
   type Props = { onconfirm: (message: string, action: () => void, yes?: string, danger?: boolean) => void }
@@ -39,12 +40,21 @@
   const permText = (p: Perm) => (p === 'granted' ? 'داده شده' : p === 'denied' ? 'رد شده' : 'هنوز پرسیده نشده')
   const allGranted = $derived(!!perms && perms.microphone === 'granted' && perms.camera === 'granted')
 
-  let shrunk = $state<string | null>(null)
-  async function shrink() {
-    const r = await app.shrinkSounds()
-    if (!r) return
-    const mb = (b: number) => fa(Math.round((b / 1e6) * 10) / 10)
-    shrunk = r.count ? `${fa(r.count)} صدا فشرده شد: از ${mb(r.before)} به ${mb(r.after)} مگابایت` : 'صدای حجیمی پیدا نشد؛ همه چیز بهینه است'
+  /** switching to «دستی» asks first whether the cards scheduled by the algorithm should come back to be set by hand */
+  let askRecheck = $state(false)
+  function chooseAlgorithm(mode: 'anki' | 'manual') {
+    if ((app.settings.algorithm ?? 'anki') === mode) return
+    if (mode === 'manual' && app.cards.some((c) => c.state === 'review')) askRecheck = true
+    else void app.setAlgorithm(mode)
+  }
+  const recheckLeft = $derived(app.recheckLeft)
+
+  /** a higher minimum may bring more question cards to today (a moment after the last tap) */
+  let pullTimer: ReturnType<typeof setTimeout> | undefined
+  function setMinQuestions(step: number) {
+    set('minQuestions', Math.min(200, Math.max(0, (app.settings.minQuestions ?? 5) + step)))
+    clearTimeout(pullTimer)
+    pullTimer = setTimeout(() => void app.flush().then(() => app.dailyPulls()), 800)
   }
 
   function set<K extends keyof typeof s>(key: K, value: (typeof s)[K]) {
@@ -173,42 +183,58 @@
 
     <div class="box">
       <h4>الگوریتم مرور</h4>
-      {#if fsrs}
-        <div class="row">
-          <div class="row-text">
-            <b>{fsrs.enabled ? 'FSRS' : 'کلاسیک انکی (SM-2)'}</b>
-            {#if !fsrs.enabled}<small>{fa(fsrs.reviews)} از {fa(fsrs.hardLimit)} مرور</small>{/if}
-          </div>
-          <span class="pill-state" class:on={fsrs.enabled}>{fsrs.enabled ? 'روشن' : 'خاموش'}</span>
+      <div class="row">
+        <div class="row-text">
+          <b>فاصله‌ی مرورها</b>
+          <small>{app.settings.algorithm === 'manual' ? 'برای هر کارت خودت می‌نویسی چند روز بعد دوباره بیاید؛ برنامه بهترین عدد را از روی یادگیری خودت پیشنهاد می‌دهد' : 'الگوریتم انکی زمان مرور بعدی را تعیین می‌کند'}</small>
         </div>
-        {#if !fsrs.enabled}
-          <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax={fsrs.hardLimit} aria-valuenow={Math.min(fsrs.reviews, fsrs.hardLimit)}>
-            <span style:width="{Math.min(100, (fsrs.reviews / fsrs.hardLimit) * 100)}%"></span>
+        <div class="seg" role="radiogroup" aria-label="الگوریتم مرور">
+          <button class:on={app.settings.algorithm !== 'manual'} role="radio" aria-checked={app.settings.algorithm !== 'manual'} onclick={() => chooseAlgorithm('anki')}>انکی</button>
+          <button class:on={app.settings.algorithm === 'manual'} role="radio" aria-checked={app.settings.algorithm === 'manual'} onclick={() => chooseAlgorithm('manual')}>دستی</button>
+        </div>
+      </div>
+      {#if app.settings.algorithm === 'manual' && app.settings.recheck}
+        <p class="note">مرور دوباره‌ی کارت‌های قبلی: {fa(recheckLeft)} کارت مانده (روزی حداکثر {fa(app.settings.recheck.perDay)} کارت، جدا از مرورهای خود آن روز).</p>
+      {/if}
+      {#if app.settings.algorithm !== 'manual'}
+        {#if fsrs}
+          <div class="row">
+            <div class="row-text">
+              <b>{fsrs.enabled ? 'FSRS' : 'کلاسیک انکی (SM-2)'}</b>
+              {#if !fsrs.enabled}<small>{fa(fsrs.reviews)} از {fa(fsrs.hardLimit)} مرور</small>{/if}
+            </div>
+            <span class="pill-state" class:on={fsrs.enabled}>{fsrs.enabled ? 'روشن' : 'خاموش'}</span>
           </div>
+          {#if !fsrs.enabled}
+            <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax={fsrs.hardLimit} aria-valuenow={Math.min(fsrs.reviews, fsrs.hardLimit)}>
+              <span style:width="{Math.min(100, (fsrs.reviews / fsrs.hardLimit) * 100)}%"></span>
+            </div>
+          {/if}
+        {:else}
+          <div class="row"><div class="row-text"><small>وضعیت الگوریتم هنوز از انکی خوانده نشده</small></div></div>
         {/if}
-      {:else}
-        <div class="row"><div class="row-text"><small>وضعیت الگوریتم هنوز از انکی خوانده نشده</small></div></div>
       {/if}
     </div>
 
     <div class="box">
-      <h4>حجم برنامه</h4>
+      <h4>کارت‌های سوال</h4>
       <div class="row">
         <div class="row-text">
-          <b>فشرده کردن صداهای قدیمی</b>
-          <small>صداهایی که با نسخه‌های قبلی ضبط شده‌اند بی‌فشرده‌اند (هر دقیقه حدود ۶ مگابایت). همان صدا با حدود یک‌دهم حجم ذخیره می‌شود و فایل‌های قدیمی پاک می‌شوند. صداهای تازه از قبل فشرده‌اند.</small>
-          {#if shrunk}<small class="done">{shrunk}</small>{/if}
+          <b>حداقل سوال در روز</b>
+          <small>اگر سوال‌های امروز کمتر از این باشد، کارت‌های سوال دیگری (اول سخت‌ترها) به مرور امروز اضافه می‌شوند</small>
         </div>
-      </div>
-      <div class="btns grow">
-        <button class="btn btn-primary" disabled={!!app.working} onclick={shrink}>کم کردن حجم صداها</button>
+        <div class="stepper">
+          <button aria-label="کمتر" onclick={() => setMinQuestions(-1)}>−</button>
+          <b>{fa(app.settings.minQuestions ?? 5)}</b>
+          <button aria-label="بیشتر" onclick={() => setMinQuestions(1)}>+</button>
+        </div>
       </div>
     </div>
 
     <div class="box">
       <h4>پشتیبان</h4>
-      <!-- which build is installed (the APK's version is 1.1.<this number>) -->
-      <p class="note">نسخه‌ی برنامه: <b dir="ltr">1.1.{__BUILD__}</b></p>
+      <!-- which build is installed (the APK's version is 2.0.<this number>) -->
+      <p class="note">نسخه‌ی برنامه: <b dir="ltr">2.0.{__BUILD__}</b></p>
       <!-- the AGPL asks that everyone who gets the app can get its source -->
       <p class="note">
         یادآور متن‌باز است (مجوز AGPL-3.0) و با موتور متن‌باز انکی کار می‌کند؛ وابسته به انکی نیست.
@@ -236,6 +262,24 @@
   </div>
   </div>
 </section>
+
+{#if askRecheck}
+  <ConfirmDialog
+    message="کارت‌هایی که تا حالا الگوریتم زمان‌بندی کرده، در روزهای آینده دوباره بیایند تا فاصله‌شان را خودت تعیین کنی؟ (روزی حداکثر ۲۰ کارت، جدا از مرورهای خود آن روز)"
+    yes="بله، دوباره بیایند"
+    alt="نه، فقط از این به بعد"
+    danger={false}
+    onno={() => (askRecheck = false)}
+    onalt={() => {
+      askRecheck = false
+      void app.setAlgorithm('manual', false)
+    }}
+    onyes={() => {
+      askRecheck = false
+      void app.setAlgorithm('manual', true)
+    }}
+  />
+{/if}
 
 <style>
   .btns {
@@ -353,9 +397,32 @@
   .switch.on i {
     inset-inline-start: 22px;
   }
-  .done {
-    color: var(--green);
-    font-weight: 700;
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    flex: none;
+  }
+  .stepper button {
+    width: 32px;
+    height: 32px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 17px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .stepper b {
+    min-width: 30px;
+    text-align: center;
+    font-weight: 800;
   }
   .note {
     font-size: 11.5px;

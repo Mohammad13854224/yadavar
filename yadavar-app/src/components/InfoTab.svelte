@@ -10,6 +10,7 @@
   import ImportDialog from './ImportDialog.svelte'
   import ItemMenu from './ItemMenu.svelte'
   import LimitDialog from './LimitDialog.svelte'
+  import { unseenCount } from '../lib/parent'
   import { parseCards, readText, type ImportRow } from '../lib/importCards'
   import VirtualGrid from './VirtualGrid.svelte'
   import type { Items } from '../lib/store.svelte'
@@ -65,9 +66,11 @@
     if (keep.length !== sel.length) selected = keep
   })
   const toggle = (key: string) => (selected = selSet.has(key) ? selected.filter((x) => x !== key) : [...selected, key])
-  const press = (key: string) => (phone.on && !editingId ? () => toggle(key) : null)
+  const press = (key: string) => (phone.on && !editingId && !app.linking ? () => toggle(key) : null)
   const pick = (key: string, open: () => void) => {
     if (performance.now() - renameEndedAt < 500) return
+    // linking: a tap on a card picks it (folders still open)
+    if (app.linking && key.startsWith('c:')) return app.togglePick(key.slice(2))
     if (selecting) toggle(key)
     else open()
   }
@@ -130,10 +133,30 @@
     const n = await app.createNode(currentId)
     if (n) await startEdit(n.id)
   }
+  /** an empty folder asks which kind of card: a concept card or a question card (only possible there) */
+  let choosing = $state(false)
   async function newCard() {
+    if (app.isEmptyPlace(currentId)) {
+      choosing = true
+      return
+    }
+    await newConceptCard()
+  }
+  async function newConceptCard() {
+    choosing = false
     const c = await app.createCard(currentId)
     if (c) await startEdit(c.id)
   }
+  async function newQuestionCard() {
+    choosing = false
+    const c = await app.createParentCard(currentId)
+    if (c) await startEdit(c.id) // its name first; then it is opened to add its questions
+  }
+
+  // ---------- «لینک»: picking the cards a question card needs ----------
+  const linking = $derived(app.linking)
+  const linkCard = $derived(app.card(linking?.cardId))
+  const picked = $derived(new Set(linking?.picked ?? []))
 
   // ---------- cards from a file: they get a folder of their own with a daily limit of new cards ----------
   let fileInput = $state<HTMLInputElement>()
@@ -187,7 +210,7 @@
     onpath(path.slice(0, -1))
   }
   // the phone's back button: one folder up (at home it is left to the app)
-  $effect(() => onBack(() => (path.length ? (goUp(), true) : false)))
+  $effect(() => onBack(() => (path.length ? (goUp(), true) : app.linking ? (app.finishLinking(false), true) : false)))
   function remove(kind: 'node' | 'card', id: string, name: string) {
     const text =
       kind === 'card'
@@ -242,6 +265,16 @@
     {/each}
   </div>
 
+  {#if linking}
+    <div class="link-bar" role="toolbar" aria-label="لینک کردن">
+      <div class="lb-text">
+        <b><Icon name="link" size={14} stroke={2.4} /> لینک «{linkCard?.name ?? ''}»</b>
+        <small>{linking.picked.length ? `${fa(linking.picked.length)} کارت انتخاب شده` : 'بین پوشه‌ها برو و کارت‌های مفهوم یا سوال لازم را انتخاب کن'}</small>
+      </div>
+      <button class="btn btn-soft" onclick={() => app.finishLinking(false)}>انصراف</button>
+      <button class="btn btn-primary" onclick={() => app.finishLinking(true)}><Icon name="check" size={16} stroke={2.6} />تایید</button>
+    </div>
+  {:else}
   <div class="toolbar">
     {#if !phone.on}
       <div class="toolbar-title">
@@ -277,9 +310,10 @@
       {/if}
     </div>
   </div>
+  {/if}
   </div>
 
-  <div class="scroll">
+  <div class="scroll" class:linking={!!linking}>
     <!-- only the tiles near the visible area exist, so even 10 000 cards stay smooth -->
     {#if entries.length}
       <VirtualGrid bind:this={grid} items={entries} {minW} {rowH} {gap} tile={entryTile} />
@@ -287,7 +321,7 @@
       <div class="grid">
         <div class="empty">
           <b>{currentId ? 'این پوشه خالی است' : 'هنوز چیزی نساخته‌ای'}</b><br />
-          با «ساخت پوشه» یا «ساخت کارت» شروع کن؛ کارت را هم داخل پوشه و هم بیرون آن می‌شود ساخت.
+          با «ساخت پوشه» یا «ساخت کارت» شروع کن؛ کارت را هم داخل پوشه و هم بیرون آن می‌شود ساخت. کارت سوال فقط در پوشه‌ی خالی ساخته می‌شود.
         </div>
       </div>
     {/if}
@@ -303,14 +337,23 @@
 <div
   class="item-card"
   class:is-new={editingId === c.id}
-  class:sel={selSet.has('c:' + c.id)}
+  class:sel={selSet.has('c:' + c.id) || picked.has(c.id)}
+  class:picked={picked.has(c.id)}
+  class:self={linking?.cardId === c.id}
   role="button"
   tabindex="0"
   use:hold={press('c:' + c.id)}
   onclick={() => !editingId && pick('c:' + c.id, () => onopencard(c.id))}
   onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && !editingId && pick('c:' + c.id, () => onopencard(c.id))}
 >
-  {#if phone.on && (!selecting || selSet.has('c:' + c.id))}
+  {#if picked.has(c.id)}<span class="pick-tick"><Icon name="check" size={13} stroke={3} /></span>{/if}
+  {#if c.parent && !linking && !selecting}
+    <button class="q-link" aria-label="لینک «{c.name}» به مفهوم‌ها" title="لینک به مفهوم‌ها و سوال‌های لازم" onclick={(e) => { e.stopPropagation(); app.startLinking(c.id) }}>
+      <Icon name="link" size={14} stroke={2.4} />
+      {#if c.parent.links?.length}<i>{fa(c.parent.links.length)}</i>{/if}
+    </button>
+  {/if}
+  {#if phone.on && !linking && (!selecting || selSet.has('c:' + c.id))}
     <button class="item-dots" aria-label="گزینه‌ها" onclick={(e) => { e.stopPropagation(); openMenu('c:' + c.id, c.name) }}>
       <Icon name="dots" size={18} />
     </button>
@@ -324,14 +367,22 @@
       <Icon name="edit" size={14} />
     </button>
   </div>
-  <div class="item-icon"><Art kind="card" /></div>
+  <div class="item-icon"><Art kind={c.parent ? 'question' : 'card'} /></div>
   {#if editingId === c.id}
     {@render renameField('card', c.name)}
   {:else}
     <div class="item-name">{c.name}</div>
   {/if}
   <div class="item-meta" class:is-due={app.isDue(c)}>
-    {c.state === 'new' ? 'جدید' : app.isDue(c) ? 'برای امروز' : dueLabel(c.due)}
+    {#if c.parent}
+      {#if c.parent.cards.length}
+        {fa(c.parent.cards.length)} سوال{unseenCount(c.parent) ? ` · ${fa(unseenCount(c.parent))} دیده‌نشده` : ''}
+      {:else}
+        کارت سوال — بازش کن
+      {/if}
+    {:else}
+      {c.state === 'new' ? 'جدید' : app.isDue(c) ? 'برای امروز' : dueLabel(c.due)}
+    {/if}
   </div>
 </div>
 {/snippet}
@@ -351,7 +402,7 @@
   onclick={() => pick('n:' + n.id, () => enter(n.id))}
   onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && pick('n:' + n.id, () => enter(n.id))}
 >
-  {#if phone.on && (!selecting || selSet.has('n:' + n.id))}
+  {#if phone.on && !linking && (!selecting || selSet.has('n:' + n.id))}
     <button class="item-dots" aria-label="گزینه‌ها" onclick={(e) => { e.stopPropagation(); openMenu('n:' + n.id, n.name) }}>
       <Icon name="dots" size={18} />
     </button>
@@ -418,6 +469,24 @@
   />
 {/if}
 
+{#if choosing}
+  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+  <div class="kind-overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && (choosing = false)}>
+    <div class="kind-box" role="dialog" aria-modal="true" aria-label="نوع کارت">
+      <h3>چه کارتی بسازم؟</h3>
+      <button class="kind" onclick={newConceptCard}>
+        <span class="k-art"><Art kind="card" /></span>
+        <span class="k-text"><b>کارت مفهوم</b><small>یک مطلب، تعریف یا فرمول برای یادگرفتن؛ روی و پشت دارد.</small></span>
+      </button>
+      <button class="kind" onclick={newQuestionCard}>
+        <span class="k-art"><Art kind="question" /></span>
+        <span class="k-text"><b>کارت سوال</b><small>یک تیپ سوال با نمونه‌های مختلف؛ هر بار یکی پرسیده می‌شود و به مفهوم‌های لازمش لینک می‌شود. فقط در پوشه‌ی خالی.</small></span>
+      </button>
+      <button class="btn btn-soft" onclick={() => (choosing = false)}>انصراف</button>
+    </div>
+  </div>
+{/if}
+
 {#if importing}
   <ImportDialog
     fileName={importing.fileName}
@@ -442,12 +511,183 @@
 {/if}
 
 <style>
+  .link-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 16px;
+    border: 1.5px solid var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, var(--surface));
+    box-shadow: 0 10px 24px -16px var(--primary);
+    margin-bottom: 18px;
+  }
+  .lb-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .lb-text b {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--primary-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lb-text small {
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .link-bar .btn {
+    flex: none;
+    padding: 10px 14px;
+    gap: 6px;
+  }
+  /* while linking: the tools of the tiles are out of the way */
+  .linking :global(.item-tools) {
+    display: none;
+  }
+  .linking :global(.item-card.self) {
+    opacity: 0.45;
+    pointer-events: none;
+  }
+  :global(.item-card.picked) {
+    border-color: var(--primary) !important;
+    background: color-mix(in srgb, var(--primary) 14%, var(--surface)) !important;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 45%, transparent) !important;
+  }
+  .pick-tick {
+    position: absolute;
+    top: 6px;
+    inset-inline-end: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--primary);
+    color: #fff;
+    z-index: 3;
+  }
+  .q-link {
+    position: absolute;
+    bottom: 12px;
+    inset-inline-end: 10px;
+    z-index: 3;
+    min-width: 28px;
+    height: 28px;
+    padding: 0 6px;
+    border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--primary) 45%, var(--line));
+    background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+    color: var(--primary-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+  }
+  .q-link i {
+    font-style: normal;
+    font-size: 10.5px;
+    font-weight: 800;
+  }
+  .kind-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 500;
+    background: var(--overlay);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+  }
+  .kind-box {
+    width: min(420px, 100%);
+    background: var(--modal);
+    border: 1px solid var(--line-2);
+    border-radius: 22px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: var(--shadow-lg);
+  }
+  .kind-box h3 {
+    font-size: 16px;
+    font-weight: 800;
+  }
+  .kind {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition: 0.2s;
+  }
+  .kind:hover {
+    border-color: var(--primary);
+    background: var(--surface-2);
+  }
+  .k-art {
+    flex: none;
+    width: 52px;
+    height: 52px;
+  }
+  .k-art :global(svg) {
+    width: 100%;
+    height: 100%;
+  }
+  .k-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .k-text b {
+    font-size: 14px;
+    font-weight: 800;
+  }
+  .k-text small {
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.7;
+  }
+  @media (max-width: 860px) {
+    .q-link {
+      bottom: auto;
+      top: 4px;
+      inset-inline-end: 4px;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 4px;
+      border-radius: 8px;
+    }
+    .link-bar .btn {
+      padding: 10px 11px;
+    }
+  }
   @media (max-width: 860px) {
     .pinned {
       position: sticky;
       top: 0;
       z-index: 20;
-      background: var(--bg);
+      /* see-through: the app's gradient shows behind it, what scrolls underneath is blurred */
+      background: color-mix(in srgb, var(--bg) 38%, transparent);
+      backdrop-filter: blur(16px) saturate(1.15);
+      -webkit-backdrop-filter: blur(16px) saturate(1.15);
       padding-bottom: 12px;
       margin-bottom: 4px;
     }

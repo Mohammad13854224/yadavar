@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onBack } from '../lib/back'
-  type Props = { message: string; onyes: () => void; onno: () => void; yes?: string; danger?: boolean }
-  let { message, onyes, onno, yes = 'حذف', danger = true }: Props = $props()
+  /** `alt` / `onalt`: a third answer between «انصراف» and the main one */
+  type Props = { message: string; onyes: () => void; onno: () => void; yes?: string; danger?: boolean; alt?: string; onalt?: () => void }
+  let { message, onyes, onno, yes = 'حذف', danger = true, alt, onalt }: Props = $props()
   $effect(() => onBack(() => (onno(), true)))
 </script>
 
@@ -11,8 +12,9 @@
 <div class="overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && onno()}>
   <div class="box" role="alertdialog" aria-modal="true" aria-label={message}>
     <p>{message}</p>
-    <div class="row">
+    <div class="row" class:three={!!alt}>
       <button class="btn btn-soft" onclick={onno}>انصراف</button>
+      {#if alt && onalt}<button class="btn btn-soft" onclick={onalt}>{alt}</button>{/if}
       <button class="btn {danger ? 'btn-danger' : 'btn-primary'}" onclick={onyes}>{yes}</button>
     </div>
   </div>
@@ -53,5 +55,9 @@
   }
   .row .btn {
     flex: 1;
+  }
+  /* three answers: one under the other, the main one on top */
+  .row.three {
+    flex-direction: column-reverse;
   }
 </style>

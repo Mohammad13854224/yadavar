@@ -276,6 +276,7 @@ def card_json(card) -> dict:
         "front": {"html": note["Front"] or empty, "widgets": extra.get("fw", [])},
         "back": {"html": note["Back"] or empty, "widgets": extra.get("bw", [])},
         "layout": extra.get("layout"),
+        "parent": extra.get("parent"),
         "state": state,
         "ready": is_ready(card),
         "parked": card.queue < 0,
@@ -323,6 +324,21 @@ def all_cards_json() -> list[dict]:
             return (cutoff - 86400 + (c.due - today) * 86400) * 1000
         return c.due * 1000 if c.type in (1, 3) else now * 1000
 
+    # parent cards keep their child cards in Extra: the list shows how many of them were asked before the card is opened
+    parents: dict[int, dict] = {}
+    for id_, flds in col.db.all(
+        "select c.id, n.flds from cards c join notes n on n.id = c.nid where n.mid = ? and n.flds like ?",
+        notetype["id"],
+        '%"parent"%',
+    ):
+        try:
+            extra = json.loads(flds.split("\x1f")[3] or "{}")
+            # a question card stays one even before its first question is added
+            if isinstance(extra.get("parent"), dict):
+                parents[id_] = extra["parent"]
+        except (ValueError, IndexError):
+            pass
+
     for id_, nid, did, odid, type_, queue, due, ivl, factor, reps, lapses, name, data in rows:
         c = SimpleNamespace(id=id_, did=did, type=type_, queue=queue, due=due)
         out.append(
@@ -332,6 +348,7 @@ def all_cards_json() -> list[dict]:
                 "name": name,
                 "front": {"html": empty, "widgets": []},
                 "back": {"html": empty, "widgets": []},
+                **({"parent": parents[id_]} if id_ in parents else {}),
                 "light": True,
                 "state": {0: "new", 1: "learning", 2: "review", 3: "learning"}.get(type_, "new"),
                 "ready": ready(c),
@@ -373,7 +390,11 @@ def media_refs(extra: dict) -> str:
     """The card's pictures and sounds written the way Anki recognises them (<img src>, [sound:]), kept in the hidden
     Extra field: Anki's own tools (Check Media in Anki or AnkiDroid) then know the files are used and never clear them."""
     out = []
-    for w in (extra.get("fw") or []) + (extra.get("bw") or []):
+    widgets = (extra.get("fw") or []) + (extra.get("bw") or [])
+    for child in (extra.get("parent") or {}).get("cards") or []:
+        widgets += (child.get("front") or {}).get("widgets") or []
+        widgets += (child.get("back") or {}).get("widgets") or []
+    for w in widgets:
         m = w.get("mediaId")
         if m and w.get("kind") in ("image", "audio"):
             out.append(f"[sound:{m}]" if w["kind"] == "audio" else f"<img src='{m}'>")
@@ -435,6 +456,8 @@ def fill_note(note, extra: dict, body: dict):
         extra["bw"] = body["back"]["widgets"]
     if "layout" in body:
         extra["layout"] = body["layout"]
+    if "parent" in body:
+        extra["parent"] = body["parent"]
     extra["media"] = media_refs(extra)
     note["Extra"] = json.dumps(extra, ensure_ascii=False)
 
@@ -520,9 +543,10 @@ def next_card(folder_id) -> dict:
 RATINGS = {1: CardAnswer.AGAIN, 2: CardAnswer.HARD, 3: CardAnswer.GOOD, 4: CardAnswer.EASY}
 
 
-def answer(card_id: int, rating: int, millis: int = 0, days=None) -> dict:
+def answer(card_id: int, rating: int, millis: int = 0, days=None, parent=None, pulls=None) -> dict:
     """Give Anki the grade and, when `days` is given, move the next review to exactly that many days from today.
-    The grade and the manual interval are one undo step."""
+    `pulls` ([{id, days}]): the cards a question card is linked to come sooner (Anki's set due date).
+    The grade, the manual interval, a parent card's child statistics and the pulls are one undo step."""
     manual = days is not None
     # A manual interval is an explicit request: even a card already reviewed today gets its new date.
     if not manual and is_practice(card_id):
@@ -548,6 +572,11 @@ def answer(card_id: int, rating: int, millis: int = 0, days=None) -> dict:
             # also store the chosen interval itself (not its previous one).
             n = max(0, min(36500, int(days)))
             col.sched.set_due_date([card_id], f"{n}!")
+        # the parent's child statistics go in the same undo step as the grade: taking the grade back takes them back too
+        if parent is not None:
+            write_note(card_id, None, {"parent": parent})
+        for p in pulls or []:
+            pull_due([int(p["id"])], int(p["days"]))
 
     tx(run)
     return {"card": card_json(col.get_card(card_id)), "revlog": revlog_json()[-1:]}
@@ -556,6 +585,15 @@ def answer(card_id: int, rating: int, millis: int = 0, days=None) -> dict:
 # ------------------------------------------------------------------ cut / copy / paste (one undo step per action)
 
 FA = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def pull_due(ids: list[int], days: int = 0):
+    """Anki's own "set due date" without "!": the cards become due `days` from today (Anki makes
+    the interval the real gap since the last review).
+    Only review cards are moved (new and learning cards come soon anyway)."""
+    ids = [i for i in ids if col.db.scalar("select type from cards where id = ?", i) == 2]
+    if ids:
+        col.sched.set_due_date(ids, str(max(0, min(36500, int(days)))))
 
 
 def tx(fn):
@@ -1035,9 +1073,19 @@ class Handler(BaseHTTPRequestHandler):
             return card_json(col.get_card(int(b["id"])))
         if path == "/api/answer":
             days = b.get("days")
-            return answer(int(b["cardId"]), int(b["rating"]), int(b.get("millis", 0)), None if days is None else int(days))
+            return answer(
+                int(b["cardId"]),
+                int(b["rating"]),
+                int(b.get("millis", 0)),
+                None if days is None else int(days),
+                b.get("parent"),
+                b.get("pulls"),
+            )
         if path == "/api/undo":
             return undo()
+        if path == "/api/pull":  # cards due today, one undo step (re-review after switching to manual, daily questions)
+            tx(lambda: pull_due([int(i) for i in b.get("ids", [])], 0))
+            return {"ok": True}
         if path == "/api/settings":
             col.set_config(SETTINGS_KEY, b)
             # only a real change of the goal touches Anki's options (that is an undo step: it would end review undo)

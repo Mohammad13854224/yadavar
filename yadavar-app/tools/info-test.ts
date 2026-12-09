@@ -95,9 +95,14 @@ async function menu(name: string) {
 async function back(): Promise<boolean> {
   return page.evaluate(() => window.yadavarBack!())
 }
-/** creates through the toolbar and names it (Enter) */
-async function make(kind: 'پوشه' | 'کارت', name?: string) {
+const kindBox = () => page.locator('[role=dialog][aria-label="نوع کارت"]')
+/** creates through the toolbar and names it (Enter); a card in an empty place asks its kind first: a concept card */
+async function make(kind: 'پوشه' | 'کارت', name?: string, question = false) {
   await tool(kind).click()
+  if (kind === 'کارت') {
+    await until('the rename box or the kind of card', async () => (await renameInput().count()) > 0 || (await kindBox().count()) > 0)
+    if (await kindBox().count()) await kindBox().locator('.kind').nth(question ? 1 : 0).click()
+  }
   await renameInput().waitFor()
   if (name !== undefined) await renameInput().fill(name)
   await renameInput().press('Enter')
@@ -1431,6 +1436,7 @@ test('N1', 'no server: creating a folder or a card says so', async () => {
   }, 'offline')
   await failing('**/api/card', async () => {
     await tool('کارت').click()
+    await kindBox().locator('.kind').first().click() // the place is empty: a concept card
     await toastSays('ساخت کارت انجام نشد')
   }, 'offline')
   eq('nothing made', await page.locator('.item-card').count(), 0)
@@ -1706,6 +1712,55 @@ async function closeEditor() {
   await editor().locator('.act.done').click()
   await until('editor closed', async () => (await editor().count()) === 0)
 }
+
+test('Q1', 'question cards: an empty place asks the kind; elsewhere a concept card at once; the question card links to cards in other folders', async () => {
+  await api.node(null, 'مفهوم‌ها')
+  await api.node(null, 'سوال‌ها')
+  const concepts = (await nodeNamed('مفهوم‌ها'))!
+  await api.card(concepts.id, 'الف')
+  await api.card(concepts.id, 'ب')
+  await open()
+  // a folder with something in it: no question asked, a concept card
+  await enter('مفهوم‌ها')
+  await tool('کارت').click()
+  await renameInput().waitFor()
+  eq('no kind asked where the folder is not empty', await kindBox().count(), 0)
+  await renameInput().press('Escape')
+  await page.locator('.path-bar .crumb').first().click()
+  // an empty folder: the kind is asked; a question card
+  await enter('سوال‌ها')
+  await tool('کارت').click()
+  await kindBox().waitFor()
+  eq('two kinds', await kindBox().locator('.kind b').allInnerTexts(), ['کارت مفهوم', 'کارت سوال'])
+  await kindBox().locator('.kind').nth(1).click()
+  await renameInput().fill('تیپ یک')
+  await renameInput().press('Enter')
+  await renameInput().waitFor({ state: 'detached' })
+  const q = (await api.snap()).cards.find((c) => c.name === 'تیپ یک') as unknown as { id: string; parent?: { cards: unknown[] } }
+  ok('saved as a question card', !!q?.parent)
+  // no second question card in that folder: it is not empty any more
+  await tool('کارت').click()
+  await renameInput().waitFor()
+  eq('not empty: no kind asked', await kindBox().count(), 0)
+  await renameInput().press('Escape')
+  // «لینک»: pick two cards in another folder, then confirm
+  await tile('تیپ یک').locator('.q-link').click()
+  await page.locator('.link-bar').waitFor()
+  await page.locator('.path-bar .crumb').first().click()
+  await enter('مفهوم‌ها')
+  await tile('الف').click()
+  await tile('ب').click()
+  ok('the count', (await page.locator('.link-bar').innerText()).includes('۲ کارت انتخاب شده'))
+  eq('no editor opened while linking', await editor().count(), 0)
+  await page.locator('.link-bar .btn-primary').click()
+  await page.locator('.link-bar').waitFor({ state: 'detached' })
+  await toastSays('۲ کارت به این سوال لینک شد')
+  const ids = (await api.snap()).cards.filter((c) => c.name === 'الف' || c.name === 'ب').map((c) => c.id).sort()
+  await until('the links are saved', async () => {
+    const saved = (await api.snap()).cards.find((c) => c.name === 'تیپ یک') as unknown as { parent: { links: string[] } }
+    return JSON.stringify([...(saved.parent.links ?? [])].sort()) === JSON.stringify(ids)
+  })
+})
 
 test('K1', 'the two switches: saved in Anki, still so after the app opens again', async () => {
   await page.goto(base.url, { timeout: 60_000 })

@@ -110,6 +110,34 @@ export interface Card {
   light?: boolean
   /** user-chosen sizes of the front/back boxes in the editor */
   layout?: CardLayout
+  /** a question card («کارت سوال»): its questions live here, one of them is asked when this card comes up */
+  parent?: ParentCardMeta
+}
+
+/** One card inside a parent card: a full card (pages, widgets, layout) plus its own review statistics. */
+export interface ChildCard {
+  id: string
+  name: string
+  front: CardSide
+  back: CardSide
+  layout?: CardLayout
+  /** how many times this child card has been asked */
+  seen: number
+  /** timestamp (ms) of the last time it was asked; null = never */
+  lastSeen: number | null
+  lastRating: 1 | 2 | 3 | 4 | null
+  /** 0..100: the higher, the more often it was answered again / hard (used to pick the next card) */
+  difficulty: number
+  /** [again, hard, good, easy] */
+  ratings: [number, number, number, number]
+}
+
+/** The contents of a question card: many questions (each a full card) that share one Anki schedule. */
+export interface ParentCardMeta {
+  createdAt: number
+  cards: ChildCard[]
+  /** the cards (concepts and other question cards) this question needs: they come sooner when it goes badly */
+  links?: string[]
 }
 
 export interface ReviewLogEntry {
@@ -135,6 +163,15 @@ export interface Settings {
   fixedCards?: boolean
   /** cards made from now on have ruled lines (missing = yes) */
   ruledCards?: boolean
+  /** «دستی»: the user sets every card's next interval; missing / 'anki' = Anki's own algorithm (SM-2, then FSRS) */
+  algorithm?: 'anki' | 'manual'
+  /**
+   * after switching to manual: the cards scheduled by the algorithm before are brought back (at most `perDay` a day on
+   * top of the day's own reviews) until each was reviewed by hand once. `pulled`: the ones brought back so far.
+   */
+  recheck?: { since: number; perDay: number; pulled: { id: string; day: number }[] } | null
+  /** questions (from question cards) to solve every day at least (missing = 5) */
+  minQuestions?: number
 }
 
 export interface Snapshot {
@@ -155,4 +192,4 @@ export const defaultSettings = (): Settings => ({
 
 export const emptySide = (): CardSide => ({ html: '<div dir="rtl"><br></div>', widgets: [] })
 
-export type TabId = 'reviews' | 'info' | 'status' | 'settings'
+export type TabId = 'reviews' | 'info' | 'status' | 'deathday' | 'known' | 'settings'

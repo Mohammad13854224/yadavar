@@ -1,6 +1,6 @@
 <script lang="ts">
   // Large gradient illustrations used on the item tiles (folder / review file / card).
-  type Props = { kind: 'folder' | 'file' | 'card' }
+  type Props = { kind: 'folder' | 'file' | 'card' | 'question' }
   let { kind }: Props = $props()
 </script>
 
@@ -43,6 +43,29 @@
     <circle cx="46" cy="45" r="13" fill="url(#remBell)" />
     <path d="M46 37.5c-3 0-5.4 2.4-5.4 5.4 0 2.6-1.4 3.6-1.4 3.6h13.6s-1.4-1-1.4-3.6c0-3-2.4-5.4-5.4-5.4z" fill="#ffffff" />
     <path d="M44 48.2a2 2 0 0 0 4 0" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" fill="none" />
+  </svg>
+{:else if kind === 'question'}
+  <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="qBack" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#fcd34d" />
+        <stop offset="1" stop-color="#f59e0b" />
+      </linearGradient>
+      <linearGradient id="qFront" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#ffffff" />
+        <stop offset="1" stop-color="#e6e9f7" />
+      </linearGradient>
+      <linearGradient id="qMark" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#a78bfa" />
+        <stop offset="1" stop-color="#7c7ff5" />
+      </linearGradient>
+    </defs>
+    <rect x="16" y="12" width="38" height="28" rx="6" fill="url(#qBack)" transform="rotate(8 35 26)" />
+    <rect x="12" y="16" width="38" height="28" rx="6" fill="#dfe3f2" transform="rotate(4 31 30)" />
+    <rect x="9" y="20" width="38" height="28" rx="6" fill="url(#qFront)" stroke="#cbd3e6" stroke-width="1.4" />
+    <circle cx="28" cy="34" r="9.5" fill="url(#qMark)" />
+    <path d="M25.2 31.4a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.2-2.8 4" stroke="#fff" stroke-width="2.1" stroke-linecap="round" fill="none" />
+    <circle cx="28" cy="39.4" r="1.2" fill="#fff" />
   </svg>
 {:else}
   <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">

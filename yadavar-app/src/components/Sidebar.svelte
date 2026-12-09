@@ -7,10 +7,12 @@
   type Props = { tab: TabId; onselect: (t: TabId) => void }
   let { tab, onselect }: Props = $props()
 
-  const tabs: { id: TabId; label: string; hint: string; icon: 'reviews' | 'info' | 'status' | 'settings' }[] = [
+  const tabs: { id: TabId; label: string; hint: string; icon: 'reviews' | 'info' | 'status' | 'hourglass' | 'known' | 'settings' }[] = [
     { id: 'reviews', label: 'مرورها', hint: 'مرورهای امروز', icon: 'reviews' },
     { id: 'info', label: 'اطلاعات', hint: 'پوشه‌ها و کارت‌ها', icon: 'info' },
     { id: 'status', label: 'وضعیت', hint: 'نمودار و آمار', icon: 'status' },
+    { id: 'deathday', label: 'روز مرگ', hint: 'به‌زودی', icon: 'hourglass' },
+    { id: 'known', label: 'بلدم', hint: 'به‌زودی', icon: 'known' },
     { id: 'settings', label: 'تنظیمات', hint: 'ظاهر و مرور', icon: 'settings' },
   ]
 
