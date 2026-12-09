@@ -9,7 +9,8 @@
   import SettingsTab from './components/SettingsTab.svelte'
   import Sidebar from './components/Sidebar.svelte'
   import StatusTab from './components/StatusTab.svelte'
-  import EmptyTab from './components/EmptyTab.svelte'
+  import DeathTab from './components/DeathTab.svelte'
+  import KnownTab from './components/KnownTab.svelte'
   import { app } from './lib/store.svelte'
   import type { TabId } from './lib/types'
 
@@ -109,9 +110,9 @@
       {:else if tab === 'status'}
         <StatusTab />
       {:else if tab === 'deathday'}
-        <EmptyTab title="روز مرگ" />
+        <DeathTab />
       {:else if tab === 'known'}
-        <EmptyTab title="بلدم" />
+        <KnownTab />
       {:else}
         <SettingsTab onconfirm={ask} />
       {/if}

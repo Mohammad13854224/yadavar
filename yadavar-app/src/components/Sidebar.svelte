@@ -11,8 +11,8 @@
     { id: 'reviews', label: 'مرورها', hint: 'مرورهای امروز', icon: 'reviews' },
     { id: 'info', label: 'اطلاعات', hint: 'پوشه‌ها و کارت‌ها', icon: 'info' },
     { id: 'status', label: 'وضعیت', hint: 'نمودار و آمار', icon: 'status' },
-    { id: 'deathday', label: 'روز مرگ', hint: 'به‌زودی', icon: 'hourglass' },
-    { id: 'known', label: 'بلدم', hint: 'به‌زودی', icon: 'known' },
+    { id: 'deathday', label: 'روز مرگ', hint: 'ددلاین کارها', icon: 'hourglass' },
+    { id: 'known', label: 'بلدم', hint: 'دفتر پیشرفت', icon: 'known' },
     { id: 'settings', label: 'تنظیمات', hint: 'ظاهر و مرور', icon: 'settings' },
   ]
 

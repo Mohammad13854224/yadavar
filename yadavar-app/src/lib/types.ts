@@ -172,6 +172,46 @@ export interface Settings {
   recheck?: { since: number; perDay: number; pulled: { id: string; day: number }[] } | null
   /** questions (from question cards) to solve every day at least (missing = 5) */
   minQuestions?: number
+  /** «روز مرگ»: the user's deadlines, a tree of tasks and their sub-tasks */
+  deaths?: DeathTask[]
+  /** «بلدم»: subjects → chapters → lessons checked off once every criterion of «بلد بودن» holds */
+  known?: KnownData
+}
+
+/** A task of «روز مرگ». A sub-task's deadline is never later than its parent's; a task with sub-tasks is done when all are. */
+export interface DeathTask {
+  id: string
+  title: string
+  note: string
+  /** the end of the chosen day (ms) */
+  deadline: number
+  done: boolean
+  doneAt: number | null
+  createdAt: number
+  children: DeathTask[]
+}
+
+export interface KnownLesson {
+  id: string
+  name: string
+  done: boolean
+}
+export interface KnownChapter {
+  id: string
+  name: string
+  open: boolean
+  lessons: KnownLesson[]
+}
+export interface KnownSubject {
+  id: string
+  name: string
+  open: boolean
+  chapters: KnownChapter[]
+}
+export interface KnownData {
+  subjects: KnownSubject[]
+  /** what «بلد بودن» means to the user: asked before a lesson is checked */
+  criteria: { id: string; text: string }[]
 }
 
 export interface Snapshot {
