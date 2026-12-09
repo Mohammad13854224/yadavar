@@ -233,8 +233,8 @@
 
     <div class="box">
       <h4>پشتیبان</h4>
-      <!-- which build is installed (the APK's version is 2.0.<this number>) -->
-      <p class="note">نسخه‌ی برنامه: <b dir="ltr">2.0.{__BUILD__}</b></p>
+      <!-- which build is installed (the APK's version is 2.1.<this number>) -->
+      <p class="note">نسخه‌ی برنامه: <b dir="ltr">2.1.{__BUILD__}</b></p>
       <!-- the AGPL asks that everyone who gets the app can get its source -->
       <p class="note">
         یادآور متن‌باز است (مجوز AGPL-3.0) و با موتور متن‌باز انکی کار می‌کند؛ وابسته به انکی نیست.

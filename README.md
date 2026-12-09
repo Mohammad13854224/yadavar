@@ -9,7 +9,7 @@
 با موتور متن‌باز انکی کار می‌کند، یاد می‌گیرد تو چطور یاد می‌گیری و حافظه‌ات را به شکل یک مغز سه‌بعدی نشان می‌دهد
 
 [![Download for Android](https://img.shields.io/badge/Download-Android-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Mohammad13854224/yadavar/releases/latest)
-[![Version 2](https://img.shields.io/badge/Version-2.0-f59e0b?style=for-the-badge)](https://github.com/Mohammad13854224/yadavar/releases/latest)
+[![Version 2](https://img.shields.io/badge/Version-2.1-f59e0b?style=for-the-badge)](https://github.com/Mohammad13854224/yadavar/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-7c6cf0?style=for-the-badge)](LICENSE)
 
 <br>
