@@ -68,7 +68,7 @@
   /** the user typed their own number: picking a grade no longer replaces it with the suggestion */
   let typed = $state(false)
   /** how this user learns (from all their reviews so far); read once when the review starts */
-  const brain = untrack(() => brainOf(app.revlog, app.settings.retention))
+  const brain = untrack(() => brainOf(app.trustedLog, app.settings.retention))
   let frontView = $state<SideView>()
   let backView = $state<SideView>()
   let shownAt = Date.now() // when the card on screen appeared (Anki records the time taken)

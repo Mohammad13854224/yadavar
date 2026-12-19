@@ -4,53 +4,51 @@ import type { ReviewLogEntry } from './types'
 /**
  * How this person learns, measured from their own review history.
  *
- * A card's memory goes through stages: it is learned at its first review (stage 1), every review it passes moves it a
- * stage up, an «دوباره» puts it back to stage 1. Each stage has a stability S (days): after t days the chance of still
- * remembering is (1 + t / (9 S))^-1, the forgetting curve FSRS uses (90 % at t = S). S of every stage is fitted to the
- * reviews that were made at that stage (when they came, and whether they were remembered), pulled towards a typical
- * learner while there are few of them. The best interval of a stage is the longest one that still keeps the chance at
- * the user's goal; the growth from stage to stage is how fast this person learns.
+ * What a grade says about the gap before it (the user's own reading of the grades): «آسان» = normal, the gap was right
+ * (or could have been longer); «خوب», «سخت» and «دوباره» = the gap was too long, more and more so. Every review so
+ * gives a right gap for the card at that moment (`FIT`).
+ *
+ * Memory grows logarithmically: the best gap before the n-th review is  a + b · ln(n)  days. a and b are fitted to the
+ * user's reviews, so the curve runs through their real data instead of above it. An easy review only says "at least
+ * this long" and a bad one "at most this long": a review on the side that contradicts the curve counts fully, on the
+ * other side less (`SLACK`).
  */
 
 export type Rating = 1 | 2 | 3 | 4
 
-/** what a typical learner looks like (used until there is enough data, and as the score's yardstick) */
-const PRIOR_S1 = 1.2
-const PRIOR_GROWTH = 2.5
-/** how many reviews the typical learner counts as, at each stage */
-const PRIOR_WEIGHT = 3
+/** the share of the gap that would have been right, by grade (again, hard, good, easy) */
+const FIT: Record<Rating, number> = { 1: 0.25, 2: 0.5, 3: 0.8, 4: 1 }
+/** how well the card was known, by grade: 0..1 (for the classes) */
+const QUALITY: Record<Rating, number> = { 1: 0, 2: 0.15, 3: 0.4, 4: 1 }
+/** the weight of a review that does not contradict the curve */
+const SLACK = 0.4
+/** a typical learner: what is assumed until there are reviews (counts as three reviews) */
+const TYPICAL = { a: 2, b: 7 }
 /** a review sooner than this after the one before (learning steps the same day) says nothing about memory in days */
 const SAME_DAY = 0.5
-export const STAGES = 6
-
-export const recallAt = (t: number, s: number) => 1 / (1 + Math.max(0, t) / (9 * Math.max(0.01, s)))
-/** the longest interval (days) that keeps the chance of remembering at `goal` */
-export const intervalFor = (s: number, goal: number) => 9 * s * (1 / goal - 1)
 
 export interface Observation {
+  cardId: string
+  /** which review it is, counted from the card's first one (or its last «دوباره»): 1, 2, 3… */
   stage: number
   days: number
-  ok: boolean
   rating: Rating
 }
 
 export interface CardTrack {
-  /** the stage the card is at now (0 = never reviewed) */
+  /** the number of the review that comes next (0 = never reviewed) */
   stage: number
   /** last review (ms); null = never */
   lastAt: number | null
   obs: Observation[]
-  /** the grades it got when it was remembered */
-  okRatings: Rating[]
 }
 
-/** One card's history read as stages. */
+/** One card's history read as numbered reviews. */
 export function trackOf(entries: ReviewLogEntry[]): CardTrack {
   const sorted = [...entries].sort((a, b) => a.at - b.at)
   let stage = 0
   let lastAt: number | null = null
   const obs: Observation[] = []
-  const okRatings: Rating[] = []
   for (const e of sorted) {
     if (lastAt === null) {
       stage = 1
@@ -63,86 +61,158 @@ export function trackOf(entries: ReviewLogEntry[]): CardTrack {
       if (e.rating === 1) stage = 1
       continue
     }
-    const ok = e.rating > 1
-    obs.push({ stage: Math.min(stage, STAGES), days, ok, rating: e.rating })
-    if (ok) {
-      okRatings.push(e.rating)
-      stage++
-    } else stage = 1
+    obs.push({ cardId: e.cardId, stage, days, rating: e.rating })
+    stage = e.rating === 1 ? 1 : stage + 1
   }
-  return { stage, lastAt, obs, okRatings }
+  return { stage, lastAt, obs }
 }
 
-type Bucket = { days: number; ok: number; no: number }
-/** reviews grouped by (nearly) the same gap: a long history costs no more than a short one to fit */
-function buckets(obs: { days: number; ok: boolean }[]): Bucket[] {
-  const m = new Map<number, Bucket>()
-  for (const o of obs) {
-    const k = Math.round(Math.log(Math.max(0.01, o.days)) * 40)
-    const b = m.get(k) ?? { days: Math.exp(k / 40), ok: 0, no: 0 }
-    if (o.ok) b.ok++
-    else b.no++
-    m.set(k, b)
-  }
-  return [...m.values()]
-}
-
-/** log-likelihood of the grouped reviews under stability s */
-function logLik(groups: Bucket[], s: number) {
-  let sum = 0
-  for (const g of groups) {
-    const p = Math.min(0.999, Math.max(0.001, recallAt(g.days, s)))
-    sum += g.ok * Math.log(p) + g.no * Math.log(1 - p)
-  }
-  return sum
-}
-
-/** the stability that best explains these reviews, starting from `prior` (which counts as PRIOR_WEIGHT reviews) */
-function fitStability(obs: { days: number; ok: boolean }[], prior: number, weight = PRIOR_WEIGHT): number {
-  const groups = buckets(obs)
-  let best = prior
-  let bestV = -Infinity
-  // a fine grid on a log scale, from about an hour to ten years
-  for (let i = 0; i <= 240; i++) {
-    const s = Math.exp(Math.log(0.05) + (i / 240) * (Math.log(3650) - Math.log(0.05)))
-    // the prior: `weight` reviews at the prior's own stability, remembered 90 % of the time
-    const pPrior = recallAt(prior, s)
-    const v = logLik(groups, s) + weight * (0.9 * Math.log(pPrior) + 0.1 * Math.log(Math.max(1e-6, 1 - pPrior)))
-    if (v > bestV) {
-      bestV = v
-      best = s
+/** a + b·ln(n) through the reviews (weighted least squares; which side of the curve a review is on sets its weight) */
+function fitCurve(obs: Observation[]): { a: number; b: number } {
+  let { a, b } = TYPICAL
+  const rows = obs.map((o) => ({ x: Math.log(o.stage), y: o.days * FIT[o.rating], easy: o.rating === 4 }))
+  const prior = [1, 2, 4].map((n) => ({ x: Math.log(n), y: TYPICAL.a + TYPICAL.b * Math.log(n) }))
+  for (let round = 0; round < 60; round++) {
+    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0
+    const add = (x: number, y: number, w: number) => {
+      const k = w / (1 + Math.max(0, a + b * x)) // long gaps scatter more
+      sw += k
+      sx += k * x
+      sy += k * y
+      sxx += k * x * x
+      sxy += k * x * y
     }
+    for (const r of rows) add(r.x, r.y, r.y > a + b * r.x === r.easy ? 1 : SLACK)
+    for (const p of prior) add(p.x, p.y, 1)
+    const det = sw * sxx - sx * sx
+    let nb = det > 1e-9 ? (sw * sxy - sx * sy) / det : b
+    nb = Math.max(0, nb) // a later review never comes sooner
+    let na = (sy - nb * sx) / sw
+    if (na < 0.5) {
+      na = 0.5
+      nb = Math.max(0, (sxy - na * sx) / Math.max(1e-9, sxx))
+    }
+    const moved = Math.abs(na - a) + Math.abs(nb - b)
+    a = na
+    b = nb
+    if (moved < 1e-4) break
   }
-  return best
+  return { a, b }
 }
 
-export interface StageFit {
-  stage: number
-  /** stability (days) */
-  s: number
-  /** the best interval at the user's goal (days, at least 1) */
-  interval: number
-  /** reviews measured at this stage */
-  n: number
-  /** of those, remembered */
-  ok: number
+/** one group of cards that behave alike */
+export interface CardClass {
+  /** 0..20: 0 = hard to keep, its gaps do not grow; 20 = always easy, its gaps keep growing */
+  label: number
+  /** the cards' own numbers in this class: from, to */
+  from: number
+  to: number
+  cards: number
+  /** share of its reviews graded «آسان» */
+  easy: number
+  /** how many times longer a gap is than the one before, on average (null: no card with two gaps yet) */
+  growth: number | null
 }
 
 export interface Brain {
-  stages: StageFit[]
-  /** the stability gained per passed review (×) */
-  growth: number
-  /** 0..100: how fast this person learns, 60 = a typical learner */
+  /** the fitted curve: best gap before review n = a + b·ln(n) */
+  a: number
+  b: number
+  /** the effect of the user's goal on the gaps (1 at 90 %) */
+  scale: number
+  /** 0..100: the cards' average class × 5; 60 = a typical learner (assumed while there is little data) */
   score: number
   /** reviews the model is built on (excluding same-day steps) */
   measured: number
-  /** share of reviews remembered */
-  okRate: number
-  /** best intervals one after another: the days on which a new card is reviewed (counted from its first day) */
-  plan: number[]
-  /** every measured review (for the chart) */
+  /** shares of the reviews: easy, forgotten */
+  easyRate: number
+  againRate: number
   points: Observation[]
-  goal: number
+  classes: CardClass[]
+  /** index into `classes` of every measured card */
+  classOf: Map<string, number>
+}
+
+/** the best gap (days, not rounded) before review n, for an average card of this user */
+export const curveAt = (brain: Pick<Brain, 'a' | 'b' | 'scale'>, n: number) =>
+  Math.max(1, (brain.a + brain.b * Math.log(Math.max(1, n))) * brain.scale)
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
+/** log2 of how much each gap is longer than the one before, on average; null with fewer than two gaps */
+function slopeOf(obs: Observation[]): number | null {
+  if (obs.length < 2) return null
+  return Math.log2(obs[obs.length - 1].days / obs[0].days) / (obs.length - 1)
+}
+
+/** one card's number, 0..20: how easy it is, whether its gaps grow, and how long it is kept against the curve */
+function strengthOf(obs: Observation[], curve: { a: number; b: number }): number {
+  // the latest reviews count most
+  let q = 0
+  let w = 0
+  obs.forEach((o, i) => {
+    const k = 0.8 ** (obs.length - 1 - i)
+    q += k * QUALITY[o.rating]
+    w += k
+  })
+  const ease = q / w
+  const last = obs[obs.length - 1]
+  const usual = Math.max(1, curve.a + curve.b * Math.log(last.stage))
+  const reach = clamp(0.5 + 0.25 * Math.log2((last.days * FIT[last.rating]) / usual), 0, 1)
+  const slope = slopeOf(obs)
+  // gaps that stay the same: 0.2, doubling every time: 1
+  const growth = slope === null ? null : clamp((slope + 0.25) / 1.25, 0, 1)
+  const v = growth === null ? (0.5 * ease + 0.2 * reach) / 0.7 : 0.5 * ease + 0.3 * growth + 0.2 * reach
+  return Math.round(20 * v)
+}
+
+/**
+ * Splits the cards' numbers into natural groups (Jenks: the borders that leave the least spread inside the groups).
+ * As few groups as explain 90 % of the spread, at most seven. Returns the ranges [from, to], lowest first.
+ */
+export function naturalClasses(values: number[]): [number, number][] {
+  if (!values.length) return []
+  const count = new Map<number, number>()
+  for (const v of values) count.set(v, (count.get(v) ?? 0) + 1)
+  const xs = [...count.keys()].sort((a, b) => a - b)
+  const n = xs.length
+  // spread (sum of squared distances to the mean) of the numbers i..j
+  const spread = (i: number, j: number) => {
+    let c = 0, s = 0, ss = 0
+    for (let k = i; k <= j; k++) {
+      const m = count.get(xs[k])!
+      c += m
+      s += m * xs[k]
+      ss += m * xs[k] * xs[k]
+    }
+    return ss - (s * s) / c
+  }
+  const total = spread(0, n - 1)
+  // cost[j]: the best split of 0..j into the groups so far; cut[k][j]: where its last group starts
+  let cost = xs.map((_, j) => spread(0, j))
+  const cut: number[][] = [xs.map(() => 0)]
+  while (cost[n - 1] > 0.1 * total && cut.length < Math.min(7, n)) {
+    const next = xs.map(() => Infinity)
+    const starts = xs.map(() => 0)
+    for (let j = cut.length; j < n; j++)
+      for (let i = cut.length; i <= j; i++) {
+        const v = cost[i - 1] + spread(i, j)
+        if (v < next[j]) {
+          next[j] = v
+          starts[j] = i
+        }
+      }
+    cost = next
+    cut.push(starts)
+  }
+  const out: [number, number][] = []
+  let j = n - 1
+  for (let k = cut.length - 1; k >= 0; k--) {
+    const i = cut[k][j]
+    out.unshift([xs[i], xs[j]])
+    j = i - 1
+  }
+  return out
 }
 
 /** The learning model of the whole collection. */
@@ -153,51 +223,48 @@ export function brainOf(revlog: ReviewLogEntry[], goal: number): Brain {
     if (list) list.push(r)
     else byCard.set(r.cardId, [r])
   }
-  const all: Observation[] = []
-  for (const list of byCard.values()) all.push(...trackOf(list).obs)
-
-  const stages: StageFit[] = []
-  let prev = 0
-  const growths: { g: number; w: number }[] = []
-  for (let k = 1; k <= STAGES; k++) {
-    const obs = all.filter((o) => o.stage === k)
-    const prior = k === 1 ? PRIOR_S1 : prev * PRIOR_GROWTH
-    // reviews that were (nearly) all remembered only say "at least": never more than three times the longest gap
-    // that was really tested (or the prior, when that is longer); a later stage never holds less than the one before
-    const tested = obs.reduce((m, o) => Math.max(m, o.days), 0)
-    const s = Math.max(prev * 1.05, Math.min(fitStability(obs, prior), Math.max(prior, 3 * tested)))
-    if (k > 1 && obs.length) growths.push({ g: s / prev, w: obs.length })
-    stages.push({ stage: k, s, interval: Math.max(1, Math.round(intervalFor(s, goal))), n: obs.length, ok: obs.filter((o) => o.ok).length })
-    prev = s
+  const tracks = new Map<string, Observation[]>()
+  const points: Observation[] = []
+  for (const [id, list] of byCard) {
+    const { obs } = trackOf(list)
+    if (!obs.length) continue
+    tracks.set(id, obs)
+    points.push(...obs)
   }
-  // the growth: weighted by how much each stage was measured, pulled to the typical one while little is known
-  const w = growths.reduce((a, x) => a + x.w, 0)
-  const logG = (growths.reduce((a, x) => a + Math.log(x.g) * x.w, 0) + PRIOR_WEIGHT * Math.log(PRIOR_GROWTH)) / (w + PRIOR_WEIGHT)
-  const growth = Math.exp(logG)
 
-  // the score: how long a card is kept after four passed reviews, against a typical learner (60); twice as long = 80
-  const s4 = stages[3].s
-  const ref = PRIOR_S1 * PRIOR_GROWTH ** 3
-  // until about 100 reviews are measured the score stays close to the typical learner's: a few lucky reviews prove little
-  const sure = Math.min(1, all.length / 100)
-  const score = Math.round(Math.min(99, Math.max(1, 60 + sure * 20 * Math.log2(s4 / ref))))
+  const curve = fitCurve(points)
+  const strength = new Map([...tracks].map(([id, obs]) => [id, strengthOf(obs, curve)]))
+  const ranges = naturalClasses([...strength.values()])
+  const classOf = new Map([...strength].map(([id, v]) => [id, ranges.findIndex(([lo, hi]) => v >= lo && v <= hi)]))
+  const classes = ranges.map(([from, to], k): CardClass => {
+    const ids = [...strength.keys()].filter((id) => classOf.get(id) === k)
+    const obs = ids.flatMap((id) => tracks.get(id)!)
+    const slopes = ids.map((id) => slopeOf(tracks.get(id)!)).filter((s) => s !== null)
+    return {
+      label: Math.round(ids.reduce((a, id) => a + strength.get(id)!, 0) / ids.length),
+      from,
+      to,
+      cards: ids.length,
+      easy: obs.filter((o) => o.rating === 4).length / obs.length,
+      growth: slopes.length ? 2 ** (slopes.reduce((a, s) => a + s, 0) / slopes.length) : null,
+    }
+  })
 
-  const plan: number[] = []
-  let day = 0
-  for (const st of stages) {
-    day += st.interval
-    plan.push(day)
+  // five typical cards (12 of 20) are counted in: a few lucky reviews prove little
+  const sum = [...strength.values()].reduce((a, v) => a + v, 0)
+  const score = Math.round((5 * (sum + 5 * 12)) / (strength.size + 5))
+  const share = (r: Rating) => (points.length ? points.filter((o) => o.rating === r).length / points.length : 0)
+  return {
+    ...curve,
+    scale: clamp((1 / goal - 1) * 9, 0.4, 2),
+    score,
+    measured: points.length,
+    easyRate: share(4),
+    againRate: share(1),
+    points,
+    classes,
+    classOf,
   }
-  const okRate = all.length ? all.filter((o) => o.ok).length / all.length : 0
-  return { stages, growth, score, measured: all.length, okRate, plan, points: all, goal }
-}
-
-/** the stability of any stage, the measured ones and beyond them with the measured growth */
-export function stageS(brain: Brain, stage: number): number {
-  const k = Math.max(1, stage)
-  if (k <= brain.stages.length) return brain.stages[k - 1].s
-  const last = brain.stages[brain.stages.length - 1]
-  return last.s * brain.growth ** (k - last.stage)
 }
 
 export interface Step {
@@ -216,9 +283,23 @@ export interface Forecast {
   days: number
   /** the three reviews after that */
   next: Step[]
-  /** the card's own factor: above 1 it is easier than the user's average card, below 1 harder */
+  /** the card's own factor: above 1 it is kept longer than the user's average card, below 1 shorter */
   factor: number
   stage: number
+}
+
+/** how this card compares with the user's average one, from its own reviews (pulled to 1 while there are few) */
+function factorOf(brain: Brain, obs: Observation[]): number {
+  let sum = 0
+  let w = 2
+  obs.forEach((o, i) => {
+    const k = 0.8 ** (obs.length - 1 - i)
+    const ratio = (o.days * FIT[o.rating]) / curveAt(brain, o.stage)
+    // easy: at least this long; anything else: at most this long
+    sum += k * Math.log(o.rating === 4 ? Math.max(1, ratio) : Math.min(1, ratio))
+    w += k
+  })
+  return clamp(Math.exp(sum / w), 0.2, 4)
 }
 
 /**
@@ -228,36 +309,37 @@ export interface Forecast {
  */
 export function forecastCard(brain: Brain, entries: ReviewLogEntry[], now = Date.now(), chosen?: Rating): Forecast {
   const t = trackOf(entries)
-  // the card's own factor on the stability: fitted to its reviews, pulled to 1 (an average card)
-  let factor = 1
-  if (t.obs.length) {
-    const scaled = t.obs.map((o) => ({ days: o.days / stageS(brain, o.stage), ok: o.ok }))
-    const tested = scaled.reduce((m, o) => Math.max(m, o.days), 0)
-    factor = Math.min(3, Math.max(1 / 3, Math.min(fitStability(scaled, 1, 5), Math.max(1, 2 * tested))))
-  }
-  // the grade it usually gets when it is remembered (its last few)
-  const recent = t.okRatings.slice(-4)
-  const usual: Rating = recent.length
-    ? (Math.min(4, Math.max(2, Math.round(recent.reduce((a, b) => a + b, 0) / recent.length))) as Rating)
-    : 3
+  const factor = factorOf(brain, t.obs)
+  const best = (n: number) => factor * curveAt(brain, n)
+
+  // the grade it usually gets (its last few); a card without any: on track
+  const recent = t.obs.slice(-4).map((o) => o.rating)
+  const usual: Rating = recent.length ? (clamp(Math.round(recent.reduce((a, b) => a + b, 0) / recent.length), 2, 4) as Rating) : 4
 
   let recallNow: number | null = null
   let rating: Rating = 3
-  if (t.lastAt !== null && t.stage > 0) {
-    recallNow = recallAt((now - t.lastAt) / DAY, factor * stageS(brain, t.stage))
-    if (recallNow < 0.5) rating = 1
-    else if (recallNow < brain.goal - 0.12) rating = 2
-    else rating = recallNow > 0.97 && usual === 4 ? 4 : usual
+  const gap = t.lastAt === null ? 0 : (now - t.lastAt) / DAY
+  if (t.stage > 0) {
+    // the forgetting curve (90 % at the best gap of an average goal)
+    recallNow = 1 / (1 + Math.max(0, gap) / (9 * (best(t.stage) / brain.scale)))
+    const late = gap / best(t.stage)
+    rating = late > 4 ? 1 : late > 2.5 ? 2 : late > 1.5 ? (Math.min(3, usual) as Rating) : usual
+  }
+
+  /** the gap after a review graded g that came `before` days after the one before it; n = the number of the next one */
+  const after = (n: number, g: Rating, before: number) => {
+    const days = best(n) * FIT[g]
+    // easy: the path is right, the next gap is never shorter than the one that just went well
+    return Math.max(1, Math.round(g === 4 ? Math.max(days, before) : days))
   }
   const r = chosen ?? rating
-  // after this review: «دوباره» starts again at stage 1, anything else moves one stage up
-  const stage = r === 1 || t.stage === 0 ? 1 : t.stage + 1
-  const best = (k: number, g: Rating) => {
-    const base = intervalFor(factor * stageS(brain, k), brain.goal)
-    return Math.max(1, Math.round(g === 2 ? base * 0.6 : g === 4 ? base * 1.3 : base))
+  const stage = r === 1 ? 1 : t.stage + 1
+  const days = after(stage, r, gap)
+  const next: Step[] = []
+  let before = days
+  for (let i = 1; i <= 3; i++) {
+    before = after(stage + i, usual, before)
+    next.push({ days: before, rating: usual })
   }
-  const days = best(stage, r === 1 ? 3 : r)
-  // reviewed at the best interval each time, the card is expected to keep its usual grade
-  const next: Step[] = [1, 2, 3].map((i) => ({ days: best(stage + i, usual), rating: usual }))
   return { recallNow, rating, days, next, factor, stage }
 }

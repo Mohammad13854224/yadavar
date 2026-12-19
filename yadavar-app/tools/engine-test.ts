@@ -378,6 +378,20 @@ async function main() {
   check('undo takes the pull back with the grade', (await dueDays(la.id)) === 10 && (await e.cardFull(lq.id)).state === 'new')
   await e.pullToToday([lb.id, lq.id])
   check('pull to today: a review card is due today, a new card is left alone', (await dueDays(lb.id)) === 0 && (await e.cardFull(lq.id)).state === 'new')
+
+  // ---- «بی‌اعتمادی به گذشته»: the whole history goes, the cards stay and start again
+  const lim = await e.createNode(null, 'محدود')
+  for (const n of ['م۱', 'م۲']) await e.createCard(lim.id, n, sd, sd)
+  await e.setNewLimit(lim.id, 1)
+  const had = await e.snapshot()
+  await e.forgetPast()
+  const clean = await e.snapshot()
+  check('forget the past: no review left, FSRS off', had.revlog.length > 0 && clean.revlog.length === 0 && !(await e.fsrs()).enabled && (await e.fsrs()).last === null, clean.revlog.length)
+  check('...every card is still there', JSON.stringify(clean.cards.map((c) => c.id).sort()) === JSON.stringify(had.cards.map((c) => c.id).sort()))
+  const odd = clean.cards.find((c) => c.state !== 'new' || !c.ready || c.reps || c.lapses || c.interval || c.recall !== undefined)
+  check('...new, ready (no daily limit in the way) and without any trace', !odd, odd)
+  const anyCard = clean.cards.find((c) => c.name === 'م۱')!
+  check('...and can be answered', (await e.answer(anyCard.id, 3, 1000)).revlog.length === 1)
   void base
 }
 

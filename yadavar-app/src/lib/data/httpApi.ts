@@ -48,6 +48,7 @@ export const httpApi: Api = {
       ...(pulls?.length ? { pulls } : {}),
     }),
   pullToToday: (ids: string[]) => call('/api/pull', { ids }),
+  forgetPast: () => call('/api/forget', {}),
   undo: () => call<{ ok?: boolean }>('/api/undo', {}),
   redo: () => call<{ ok?: boolean }>('/api/redo', {}),
   moveItems: (nodes: string[], cards: string[], to: string | null) => call('/api/move', { nodes, cards, to }),

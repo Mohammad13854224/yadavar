@@ -34,6 +34,12 @@ export function linkShare(rating: 1 | 2 | 3 | 4): number | null {
   return rating === 4 ? null : rating === 3 ? 0.75 : rating === 2 ? 0.4 : 0
 }
 
+/** The same questions as if none had ever been asked. */
+export const forgetAnswers = (meta: ParentCardMeta): ParentCardMeta => ({
+  ...meta,
+  cards: meta.cards.map((c) => ({ ...c, seen: 0, lastSeen: null, lastRating: null, difficulty: 0, ratings: [0, 0, 0, 0] })),
+})
+
 /** How many child cards have never been asked. */
 export function unseenCount(meta: ParentCardMeta | undefined | null): number {
   return meta?.cards.filter((c) => c.seen === 0).length ?? 0

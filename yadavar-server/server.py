@@ -596,6 +596,20 @@ def pull_due(ids: list[int], days: int = 0):
         col.sched.set_due_date(ids, str(max(0, min(36500, int(days)))))
 
 
+def forget_past():
+    """«بی‌اعتمادی به گذشته»: every card starts again as a new one, in the order the cards were made, and the review log is
+    emptied; no card and no folder is touched otherwise. FSRS was trained on that log: it is off until there is new
+    evidence. Daily new-card limits of folders are lifted, so all cards come up. Cannot be undone."""
+    ids = col.db.list("select id from cards order by nid, id")
+    if ids:
+        col.sched.schedule_cards_as_new(ids, restore_position=False, reset_counts=True)
+    for did in [d.id for d in col.decks.all_names_and_ids(include_filtered=False) if col.decks.get(d.id).get("newLimit")]:
+        set_new_limit(did, None)
+    col.db.execute("delete from revlog")
+    col.remove_config("ankio_fsrs_check")
+    set_deck_options(fsrs=False)
+
+
 def tx(fn):
     """Runs several Anki operations as ONE undo step (Anki's own merge of undo entries)."""
     start = col.undo_status().last_step
@@ -1085,6 +1099,9 @@ class Handler(BaseHTTPRequestHandler):
             return undo()
         if path == "/api/pull":  # cards due today, one undo step (re-review after switching to manual, daily questions)
             tx(lambda: pull_due([int(i) for i in b.get("ids", [])], 0))
+            return {"ok": True}
+        if path == "/api/forget":
+            forget_past()
             return {"ok": True}
         if path == "/api/settings":
             col.set_config(SETTINGS_KEY, b)

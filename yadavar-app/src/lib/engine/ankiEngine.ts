@@ -648,6 +648,22 @@ export class AnkiEngine implements Api {
     return { ok: true }
   }
 
+  /**
+   * «بی‌اعتمادی به گذشته»: every card starts again as a new one, in the order the cards were made, and the review log is
+   * emptied; no card and no folder is touched otherwise. FSRS was trained on that log: it is off until there is new
+   * evidence. Daily new-card limits of folders are lifted, so all cards come up. Cannot be undone.
+   */
+  async forgetPast() {
+    await this.init()
+    const cardIds = (await this.sql('select id from cards order by nid, id')).map((r) => Number(r[0]))
+    if (cardIds.length) await this.rpc.call('scheduleCardsAsNew', { cardIds, log: false, restorePosition: false, resetCounts: true })
+    for (const d of await this.deckNames()) if ((await this.deckJson(d.id)).newLimit) await this.setNewLimit(String(d.id), null)
+    await this.sql('delete from revlog')
+    await this.setConfig(FSRS_CHECK_KEY, null)
+    await this.setDeckOptions({ fsrs: false })
+    return { ok: true }
+  }
+
   async answer(cardId: string, rating: number, millis: number, days?: number | null, parent?: ParentCardMeta, pulls?: { id: string; days: number }[]) {
     // A manual interval is an explicit request: even a card that was already reviewed today gets its new date.
     const manual = days != null

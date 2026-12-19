@@ -172,6 +172,13 @@ export interface Settings {
   recheck?: { since: number; perDay: number; pulled: { id: string; day: number }[] } | null
   /** questions (from question cards) to solve every day at least (missing = 5) */
   minQuestions?: number
+  /**
+   * «بی‌اعتمادی به گذشته»: when it was pressed (ms). Cards made before it never enter the learning model
+   * («نمودار یادگیری مغز من»), not even with their new reviews.
+   */
+  distrustAt?: number
+  /** how fast sounds play in review (1 to 3; missing = 1) */
+  audioRate?: number
   /** «روز مرگ»: the user's deadlines, a tree of tasks and their sub-tasks */
   deaths?: DeathTask[]
   /** «بلدم»: subjects → chapters → lessons checked off once every criterion of «بلد بودن» holds */

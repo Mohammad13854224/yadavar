@@ -5,14 +5,26 @@
 
 <script lang="ts">
   import { fa } from '../lib/format'
+  import { app } from '../lib/store.svelte'
   import Icon from './Icon.svelte'
 
   /**
    * The app's own sound player (instead of the browser's): a play button, a bar with a handle that is always visible,
    * however narrow the player is, and the time when there is room for it. Drag or tap the bar to jump.
    */
-  type Props = { url: string }
-  let { url }: Props = $props()
+  type Props = {
+    url: string
+    /** in review: a button that sets how fast sounds play (one speed for all sounds, remembered) */
+    speed?: boolean
+  }
+  let { url, speed = false }: Props = $props()
+
+  const RATES = [1, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3]
+  const rate = $derived(speed ? (app.settings.audioRate ?? 1) : 1)
+  $effect(() => {
+    void src // a newly loaded sound starts at its default speed
+    if (audio) audio.defaultPlaybackRate = audio.playbackRate = rate
+  })
 
   let audio = $state<HTMLAudioElement>()
   let track = $state<HTMLElement>()
@@ -178,6 +190,24 @@
     <span class="knob" class:on={seeking} style:left="{part * 100}%"></span>
   </div>
   <span class="time">{clock(time)}<i>/</i>{clock(duration)}</span>
+  {#if speed}
+    <select
+      class="rate"
+      class:on={rate !== 1}
+      aria-label="سرعت پخش"
+      value={rate}
+      onpointerdown={(e) => e.stopPropagation()}
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.stopPropagation()}
+      onchange={(e) => {
+        app.settings.audioRate = +e.currentTarget.value
+        app.saveSettings()
+        e.currentTarget.blur() // the review's keys work again
+      }}
+    >
+      {#each RATES as r (r)}<option value={r}>{fa(r)}×</option>{/each}
+    </select>
+  {/if}
 </div>
 
 <style>
@@ -267,8 +297,35 @@
     opacity: 0.55;
     margin: 0 2px;
   }
+  /* looks like a button; the list itself is the phone's own */
+  .rate {
+    flex: none;
+    appearance: none;
+    -webkit-appearance: none;
+    height: 26px;
+    min-width: 38px;
+    padding: 0 6px;
+    border-radius: 99px;
+    border: 1px solid var(--line-2);
+    background: var(--surface-3);
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 800;
+    text-align: center;
+    text-align-last: center;
+    cursor: pointer;
+  }
+  .rate.on {
+    border-color: var(--primary);
+    color: var(--primary-text);
+  }
+  .rate option {
+    background: var(--surface);
+    color: var(--text);
+  }
   /* narrow: the bar and its handle keep the room, the time goes */
-  @container (max-width: 150px) {
+  @container (max-width: 190px) {
     .time {
       display: none;
     }

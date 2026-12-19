@@ -90,6 +90,8 @@ export interface Api {
   ): Promise<{ card: Card; revlog: ReviewLogEntry[]; practice?: boolean }>
   /** review cards made due today (Anki's set due date without "!"); one undo step */
   pullToToday(ids: string[]): Promise<unknown>
+  /** every card becomes a new card again and the whole review log is emptied (cards and folders stay); cannot be undone */
+  forgetPast(): Promise<unknown>
   undo(): Promise<{ ok?: boolean }>
   redo(): Promise<{ ok?: boolean }>
   /** Cut + paste into a folder (null = the top level): folders are renamed into it, cards change deck; both keep their schedule. */

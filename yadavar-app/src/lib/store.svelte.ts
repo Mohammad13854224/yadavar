@@ -4,7 +4,7 @@ import { localRepository } from './data/repository'
 import { DAY, fa as faNum, startOfDay } from './format'
 import { sideFor, type ImportRow } from './importCards'
 import { newCardLayout } from './sides'
-import { linkShare, newChildCard, newParentMeta, recordChildAnswer, unseenCount } from './parent'
+import { forgetAnswers, linkShare, newChildCard, newParentMeta, recordChildAnswer, unseenCount } from './parent'
 import {
   defaultSettings,
   emptySide,
@@ -313,6 +313,43 @@ class AppStore {
       this.toast('پاک‌کردن انجام نشد؛ ارتباط با انکی برقرار نیست')
       await this.refresh() // whatever Anki holds now
     }
+  }
+
+  /**
+   * «بی‌اعتمادی به گذشته»: the whole review history goes (grades, schedules, the questions' own statistics), every card
+   * comes up again as a new one, and the cards made until now stay out of the learning model. No card is deleted.
+   */
+  async distrustPast() {
+    await this.flush()
+    this.working = 'در حال پاک کردن گذشته…'
+    try {
+      await this.serial(async () => {
+        await api.forgetPast()
+        for (const c of this.cards) {
+          if (c.parent?.cards.some((x) => x.seen)) await api.updateCard(c.id, { parent: forgetAnswers($state.snapshot(c.parent) as ParentCardMeta) })
+        }
+      })
+      // cards made together in one go carry creation times a little ahead of the clock
+      this.settings.distrustAt = this.cards.reduce((m, c) => Math.max(m, c.createdAt + 1), Date.now())
+      this.settings.recheck = null
+      this.settingsDirty = true
+      await this.flush()
+      this.toast('گذشته پاک شد؛ همه‌ی کارت‌ها برای مرور از اول آماده‌اند')
+    } catch {
+      this.toast('پاک کردن گذشته انجام نشد')
+    } finally {
+      this.working = ''
+    }
+    this.resetHistory()
+    await this.refresh()
+    void api.fsrs().then((f) => (this.fsrs = f), () => {})
+  }
+
+  /** the reviews the learning model is built on: none of the cards made before «بی‌اعتمادی به گذشته» */
+  get trustedLog(): ReviewLogEntry[] {
+    const since = this.settings.distrustAt
+    if (!since) return this.revlog
+    return this.revlog.filter((r) => (this.card(r.cardId)?.createdAt ?? 0) >= since)
   }
 
   toast(text: string, ms = 2600) {

@@ -157,7 +157,7 @@
             {#if w.kind === 'image'}
               <img src={urls[w.mediaId]} alt="" draggable="false" />
             {:else}
-              <AudioPlayer url={urls[w.mediaId]} />
+              <AudioPlayer url={urls[w.mediaId]} speed />
             {/if}
           {/if}
         </div>

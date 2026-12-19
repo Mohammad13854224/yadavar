@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { fa } from '../lib/format'
+  import { fa, formatDate } from '../lib/format'
   import { app } from '../lib/store.svelte'
   import type { ThemeChoice } from '../lib/types'
   import ConfirmDialog from './ConfirmDialog.svelte'
@@ -42,9 +42,13 @@
 
   /** switching to «دستی» asks first whether the cards scheduled by the algorithm should come back to be set by hand */
   let askRecheck = $state(false)
+  /** leaving «دستی» is confirmed first */
+  let askAnki = $state(false)
+  let askDistrust = $state(false)
   function chooseAlgorithm(mode: 'anki' | 'manual') {
     if ((app.settings.algorithm ?? 'anki') === mode) return
     if (mode === 'manual' && app.cards.some((c) => c.state === 'review')) askRecheck = true
+    else if (mode === 'anki') askAnki = true
     else void app.setAlgorithm(mode)
   }
   const recheckLeft = $derived(app.recheckLeft)
@@ -233,8 +237,8 @@
 
     <div class="box">
       <h4>پشتیبان</h4>
-      <!-- which build is installed (the APK's version is 2.1.<this number>) -->
-      <p class="note">نسخه‌ی برنامه: <b dir="ltr">2.1.{__BUILD__}</b></p>
+      <!-- which build is installed (the APK's version is 2.2.<this number>) -->
+      <p class="note">نسخه‌ی برنامه: <b dir="ltr">2.2.{__BUILD__}</b></p>
       <!-- the AGPL asks that everyone who gets the app can get its source -->
       <p class="note">
         یادآور متن‌باز است (مجوز AGPL-3.0) و با موتور متن‌باز انکی کار می‌کند؛ وابسته به انکی نیست.
@@ -253,6 +257,16 @@
 
     <div class="box">
       <h4>داده‌ها</h4>
+      <div class="row">
+        <div class="row-text">
+          <b>بی‌اعتمادی به گذشته</b>
+          <small>اطلاعات مرور همه‌ی کارت‌ها پاک می‌شود و همه از اول به تب «مرورها» می‌آیند؛ هیچ کارتی پاک نمی‌شود. «نمودار یادگیری مغز من» فقط از کارت‌هایی ساخته می‌شود که بعد از آن می‌سازی.</small>
+          {#if app.settings.distrustAt}<small>آخرین بار: {formatDate(app.settings.distrustAt)}</small>{/if}
+        </div>
+      </div>
+      <div class="btns grow" style="margin-bottom:10px">
+        <button class="btn btn-soft" disabled={!app.cards.length} onclick={() => (askDistrust = true)}>بی‌اعتمادی به گذشته</button>
+      </div>
       <div class="btns grow">
         <button class="btn btn-danger" onclick={() => onconfirm('همه‌ی پوشه‌ها و کارت‌ها برای همیشه حذف شوند؟', () => app.resetAll(false))}>
           <Icon name="trash" size={16} />پاک‌کردن همه‌چیز
@@ -262,6 +276,33 @@
   </div>
   </div>
 </section>
+
+{#if askAnki}
+  <ConfirmDialog
+    message="از حالت «دستی» به «انکی» بروی؟ از این به بعد الگوریتم انکی زمان مرور بعدی را تعیین می‌کند و کادر «روز» در مرور نشان داده نمی‌شود."
+    yes="بله، انکی"
+    danger={false}
+    onno={() => (askAnki = false)}
+    onyes={() => {
+      askAnki = false
+      void app.setAlgorithm('anki')
+    }}
+  />
+{/if}
+
+{#if askDistrust}
+  <ConfirmDialog
+    message="همه‌ی اطلاعات مرور {fa(app.cards.length)} کارت (نمره‌ها، فاصله‌ها، آمار) برای همیشه پاک شود و همه از اول مرور شوند؟ خود کارت‌ها و پوشه‌ها می‌مانند. این کار برگشت ندارد؛ بهتر است اول پشتیبان بگیری."
+    yes="بله، گذشته را پاک کن"
+    alt="اول پشتیبان بگیر"
+    onno={() => (askDistrust = false)}
+    onalt={() => void app.exportBackup()}
+    onyes={() => {
+      askDistrust = false
+      void app.distrustPast()
+    }}
+  />
+{/if}
 
 {#if askRecheck}
   <ConfirmDialog
